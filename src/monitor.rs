@@ -43,10 +43,15 @@ impl Choice {
         if raw.eq_ignore_ascii_case("all") {
             return Choice::All;
         }
-        let ids = distinct_ids(raw.split('|'));
+        Choice::from_ids(raw.split('|'))
+    }
+
+    pub fn from_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Self {
+        let ids = distinct_ids(ids);
         if ids.is_empty() { Choice::Primary } else { Choice::Selected(ids) }
     }
 
+    #[cfg(test)]
     pub fn as_setting(&self) -> Option<String> {
         match self {
             Choice::Primary => None,
@@ -478,6 +483,15 @@ mod tests {
         let raw = format!("{LEFT_ID} || {MAIN_ID}|{}| ", LEFT_ID.to_ascii_lowercase());
         assert_eq!(Choice::parse(&raw), selected(&[LEFT_ID, MAIN_ID]));
         assert_eq!(selected(&[LEFT_ID, MAIN_ID]).as_setting(), Some(format!("{LEFT_ID}|{MAIN_ID}")));
+    }
+
+    #[test]
+    fn listed_ids_lose_blanks_and_repeats_but_are_never_split() {
+        let lower = LEFT_ID.to_ascii_lowercase();
+        assert_eq!(Choice::from_ids([" ", LEFT_ID, "", MAIN_ID, &lower].into_iter()), selected(&[LEFT_ID, MAIN_ID]));
+        assert_eq!(Choice::from_ids([" a|b ", "all"].into_iter()), selected(&["a|b", "all"]));
+        assert_eq!(Choice::from_ids(["", "  "].into_iter()), Choice::Primary);
+        assert_eq!(Choice::from_ids(std::iter::empty()), Choice::Primary);
     }
 
     #[test]

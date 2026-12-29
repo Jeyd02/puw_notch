@@ -45,6 +45,18 @@ impl J {
     pub fn str(&self) -> Option<&str> {
         if let J::Str(s) = self { Some(s) } else { None }
     }
+
+    pub fn bool(&self) -> Option<bool> {
+        if let J::Bool(b) = self { Some(*b) } else { None }
+    }
+
+    pub fn num(&self) -> Option<&str> {
+        if let J::Num(n) = self { Some(n) } else { None }
+    }
+
+    pub fn arr(&self) -> Option<&[J]> {
+        if let J::Arr(items) = self { Some(items) } else { None }
+    }
 }
 
 pub fn parse(text: &str) -> Result<J, String> {
@@ -290,6 +302,16 @@ mod tests {
     fn a_byte_order_mark_and_deep_nesting_are_handled() {
         assert_eq!(parse("\u{feff}{}").unwrap(), J::Obj(Vec::new()));
         assert!(parse(&"[".repeat(500)).is_err(), "nesting is capped instead of overflowing the stack");
+    }
+
+    #[test]
+    fn each_reader_returns_only_values_of_its_own_kind() {
+        let value = parse(r#"[true, 2.5, "x", [null]]"#).unwrap();
+        let items = value.arr().unwrap();
+        assert_eq!(items.iter().map(J::bool).collect::<Vec<_>>(), [Some(true), None, None, None]);
+        assert_eq!(items.iter().map(J::num).collect::<Vec<_>>(), [None, Some("2.5"), None, None]);
+        assert_eq!(items.iter().map(J::str).collect::<Vec<_>>(), [None, None, Some("x"), None]);
+        assert_eq!(items.iter().map(J::arr).collect::<Vec<_>>(), [None, None, None, Some(&[J::Null][..])]);
     }
 
     #[test]

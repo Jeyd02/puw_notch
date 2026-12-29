@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use crate::jsonedit::{self, J};
 use crate::weather::Place;
 use windows::core::{s, w, GUID, PCWSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -155,8 +156,12 @@ pub fn battery_changed() {
     }
 }
 
+const SETTINGS_FILE: &str = "settings.json";
+const LEGACY_SETTINGS_FILE: &str = "settings.txt";
+const SETTINGS_VERSION: u32 = 1;
+
 fn settings_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("PuwNotch").join("settings.txt"))
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("PuwNotch").join(SETTINGS_FILE))
 }
 
 const LOG_MAX: u64 = 64 * 1024;
@@ -297,34 +302,140 @@ fn parse_settings(text: &str) -> Settings {
     s
 }
 
+fn parse_settings_json(text: &str) -> Result<Settings, String> {
+    let root = jsonedit::parse(text)?;
+    if !matches!(root, J::Obj(_)) {
+        return Err("expected an object at the top level".to_string());
+    }
+    let base = Settings::default();
+    let flag = |key: &str, fallback: bool| root.get(key).and_then(J::bool).unwrap_or(fallback);
+    let text = |key: &str| root.get(key).and_then(J::str).map(str::trim);
+    let number = |key: &str| root.get(key).and_then(J::num).and_then(|n| n.parse::<i64>().ok());
+    let percent = |key: &str, fallback: u8| number(key).map_or(fallback, |n| n.clamp(0, 100) as u8);
+    Ok(Settings {
+        minimal: flag("minimal", base.minimal),
+        lang: text("lang").and_then(crate::i18n::Lang::from_tag).unwrap_or(base.lang),
+        robot: flag("robot", base.robot),
+        volume_keys: flag("volume_keys", base.volume_keys),
+        style: text("style").and_then(crate::notch::Style::from_tag).unwrap_or(base.style),
+        approve: flag("approve", base.approve),
+        place: text("city").and_then(crate::weather::parse_place),
+        unit: text("unit").and_then(crate::weather::Unit::from_tag),
+        notes_cleared: number("notes_cleared").filter(|id| *id > 0).unwrap_or(base.notes_cleared),
+        pages: number("pages").and_then(|n| u16::try_from(n).ok()).map(|mask| mask & ALL_PAGES).filter(|mask| *mask != 0).unwrap_or(base.pages),
+        sun_view: flag("sun_view", base.sun_view),
+        activity: flag("activity", base.activity),
+        glass: flag("glass", base.glass),
+        glass_style: text("glass_style").and_then(crate::notch::GlassStyle::from_tag).unwrap_or(base.glass_style),
+        theme: text("theme").and_then(crate::notch::Theme::from_tag).unwrap_or(base.theme),
+        glass_tint: percent("glass_tint", base.glass_tint),
+        glass_blur: percent("glass_blur", base.glass_blur),
+        monitor: if let Some(raw) = text("monitor") {
+            crate::monitor::Choice::parse(raw)
+        } else if let Some(items) = root.get("monitor").and_then(J::arr) {
+            crate::monitor::Choice::from_ids(items.iter().filter_map(J::str))
+        } else {
+            base.monitor
+        },
+    })
+}
+
+fn load_legacy_settings(path: &Path) -> Settings {
+    let legacy = path.with_file_name(LEGACY_SETTINGS_FILE);
+    if legacy == path {
+        return Settings::default();
+    }
+    std::fs::read_to_string(legacy).map_or_else(|_| Settings::default(), |text| parse_settings(&text))
+}
+
 fn load_settings_from(path: &Path) -> Settings {
-    std::fs::read_to_string(path).map_or_else(|_| Settings::default(), |t| parse_settings(&t))
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log(&format!("{SETTINGS_FILE} unreadable: {e}"));
+            }
+            return load_legacy_settings(path);
+        }
+    };
+    match parse_settings_json(&text) {
+        Ok(s) => s,
+        Err(e) if text.trim_start_matches('\u{feff}').trim_start().starts_with('{') => {
+            log(&format!("{SETTINGS_FILE} invalid: {e}"));
+            load_legacy_settings(path)
+        }
+        Err(_) => parse_settings(&text),
+    }
 }
 
 pub fn load_settings() -> Settings {
     settings_path().map_or_else(Settings::default, |p| load_settings_from(&p))
 }
 
-fn format_settings(s: &Settings) -> String {
-    let city = s.place.as_ref().map_or(String::new(), |p| format!("city={}\n", crate::weather::place_line(p)));
-    let unit = s.unit.map_or(String::new(), |u| format!("unit={}\n", u.tag()));
-    let sun = if s.sun_view { "sunview=1\n" } else { "" };
-    let act = if s.activity { "activity=1\n" } else { "" };
-    let theme = if s.theme == crate::notch::Theme::System { String::new() } else { format!("theme={}\n", s.theme.tag()) };
-    let tint = if s.glass_tint == crate::render::DEFAULT_GLASS_TINT { String::new() } else { format!("glasstint={}\n", s.glass_tint.min(100)) };
-    let blur = if s.glass_blur == crate::render::DEFAULT_GLASS_BLUR { String::new() } else { format!("glassblur={}\n", s.glass_blur.min(100)) };
-    let gstyle = if s.glass_style == crate::notch::GlassStyle::Raised { String::new() } else { format!("glassstyle={}\n", s.glass_style.tag()) };
-    let glass = format!("{}{gstyle}{theme}{tint}{blur}", if s.glass { "" } else { "glass=0\n" });
-    let cleared = if s.notes_cleared > 0 { format!("notes_cleared={}\n", s.notes_cleared) } else { String::new() };
-    let monitor = s.monitor.as_setting().map_or(String::new(), |ids| format!("monitor={ids}\n"));
-    format!("minimal={}\nlang={}\nrobot={}\nvolkeys={}\nstyle={}\napprove={}\npages={}\npages9=1\npages10=1\n{city}{unit}{sun}{act}{glass}{cleared}{monitor}", s.minimal as u8, s.lang.tag(), s.robot as u8, s.volume_keys as u8, s.style.tag(), s.approve as u8, s.pages)
+fn monitor_json(choice: &crate::monitor::Choice) -> J {
+    use crate::monitor::Choice;
+    let clean = match choice {
+        Choice::Selected(ids) => {
+            let bare: Vec<String> = ids.iter().map(|id| id.replace(['\r', '\n'], "")).collect();
+            Choice::from_ids(bare.iter().map(String::as_str))
+        }
+        other => other.clone(),
+    };
+    match clean {
+        Choice::Primary => J::Str("primary".into()),
+        Choice::All => J::Str("all".into()),
+        Choice::Selected(ids) => J::Arr(ids.into_iter().map(J::Str).collect()),
+    }
+}
+
+fn format_settings_json(s: &Settings) -> String {
+    let text = |value: &str| J::Str(value.to_string());
+    let mut root = J::Obj(Vec::new());
+    root.set("version", J::Num(SETTINGS_VERSION.to_string()));
+    root.set("minimal", J::Bool(s.minimal));
+    root.set("lang", text(s.lang.tag()));
+    root.set("robot", J::Bool(s.robot));
+    root.set("volume_keys", J::Bool(s.volume_keys));
+    root.set("style", text(s.style.tag()));
+    root.set("approve", J::Bool(s.approve));
+    root.set("pages", J::Num(s.pages.to_string()));
+    root.set("activity", J::Bool(s.activity));
+    root.set("sun_view", J::Bool(s.sun_view));
+    root.set("glass", J::Bool(s.glass));
+    root.set("glass_style", text(s.glass_style.tag()));
+    root.set("theme", text(s.theme.tag()));
+    root.set("glass_tint", J::Num(s.glass_tint.min(100).to_string()));
+    root.set("glass_blur", J::Num(s.glass_blur.min(100).to_string()));
+    root.set("monitor", monitor_json(&s.monitor));
+    if let Some(place) = &s.place {
+        root.set("city", J::Str(crate::weather::place_line(place)));
+    }
+    if let Some(unit) = s.unit {
+        root.set("unit", text(unit.tag()));
+    }
+    if s.notes_cleared > 0 {
+        root.set("notes_cleared", J::Num(s.notes_cleared.to_string()));
+    }
+    jsonedit::pretty(&root)
 }
 
 fn save_settings_to(path: &Path, s: &Settings) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, format_settings(s));
+    let content = format_settings_json(s);
+    let temp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&temp, &content) {
+        log(&format!("{SETTINGS_FILE} not saved: {e}"));
+        let _ = std::fs::remove_file(&temp);
+        return;
+    }
+    if std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        if let Err(e) = std::fs::write(path, &content) {
+            log(&format!("{SETTINGS_FILE} not saved: {e}"));
+        }
+    }
 }
 
 pub fn save_settings(s: Settings) {
@@ -636,36 +747,162 @@ mod tests {
         [Choice::Primary, Choice::All, Choice::Selected(vec![SIDE_MONITOR.into()]), Choice::Selected(vec![SIDE_MONITOR.into(), MAIN_MONITOR.into()])]
     }
 
+    fn json_of(s: &Settings) -> J {
+        jsonedit::parse(&format_settings_json(s)).unwrap()
+    }
+
     #[test]
     fn written_settings_read_back_the_same() {
         for s in [Settings::default(), changed_settings()] {
-            assert_eq!(parse_settings(&format_settings(&s)), s);
+            assert_eq!(parse_settings_json(&format_settings_json(&s)), Ok(s));
         }
         for monitor in every_monitor_choice() {
             let s = Settings { monitor, ..changed_settings() };
-            assert_eq!(parse_settings(&format_settings(&s)), s);
+            assert_eq!(parse_settings_json(&format_settings_json(&s)), Ok(s));
         }
-        let shown = |monitor| format_settings(&Settings { monitor, ..Settings::default() });
-        assert!(shown(crate::monitor::Choice::All).ends_with("\nmonitor=all\n"));
-        assert!(shown(every_monitor_choice()[3].clone()).ends_with(&format!("\nmonitor={SIDE_MONITOR}|{MAIN_MONITOR}\n")));
-        assert!(!format_settings(&Settings::default()).contains("monitor="), "following the primary writes nothing");
-        assert!(format_settings(&changed_settings()).ends_with(&format!("monitor={SIDE_MONITOR}\n")));
-        let sneaky = Settings { monitor: crate::monitor::Choice::Selected(vec!["a\r\nglass=0".into()]), ..Settings::default() };
-        assert!(format_settings(&sneaky).ends_with("monitor=aglass=0\n"), "an id never starts a line of its own");
+    }
+
+    #[test]
+    fn the_monitor_is_written_as_a_word_or_a_list_of_ids() {
+        use crate::monitor::Choice;
+        let shown = |monitor| json_of(&Settings { monitor, ..Settings::default() }).get("monitor").cloned().unwrap();
+        let list = |ids: &[&str]| J::Arr(ids.iter().map(|id| J::Str(id.to_string())).collect());
+        let written = every_monitor_choice().map(shown);
+        assert_eq!(written, [J::Str("primary".into()), J::Str("all".into()), list(&[SIDE_MONITOR]), list(&[SIDE_MONITOR, MAIN_MONITOR])]);
+        let messy = Choice::Selected(vec!["a\r\nb".into(), " ".into(), "AB".into(), "c|d".into()]);
+        assert_eq!(shown(messy), list(&["ab", "c|d"]), "ids lose line breaks and repeats but are never split");
+        for empty in [vec![], vec!["\r\n".to_string(), " ".to_string()]] {
+            assert_eq!(shown(Choice::Selected(empty)), J::Str("primary".into()));
+        }
+    }
+
+    #[test]
+    fn the_json_file_names_every_setting_and_leaves_out_unset_ones() {
+        let always = ["version", "minimal", "lang", "robot", "volume_keys", "style", "approve", "pages", "activity", "sun_view", "glass", "glass_style", "theme", "glass_tint", "glass_blur", "monitor"];
+        let keys = |s: &Settings| {
+            let J::Obj(items) = json_of(s) else { panic!() };
+            items.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&Settings::default()), always);
+        assert_eq!(keys(&changed_settings()), [&always[..], &["city", "unit", "notes_cleared"]].concat());
+        let json = json_of(&Settings { glass_tint: 250, glass_blur: 101, ..changed_settings() });
+        assert_eq!(json.get("version").and_then(J::num), Some("1"));
+        assert_eq!(json.get("lang").and_then(J::str), Some("ja"));
+        assert_eq!(json.get("volume_keys").and_then(J::bool), Some(true));
+        assert_eq!(json.get("glass_tint").and_then(J::num), Some("100"));
+        assert_eq!(json.get("glass_blur").and_then(J::num), Some("100"));
+    }
+
+    #[test]
+    fn missing_or_wrong_json_fields_keep_their_defaults() {
+        use crate::monitor::Choice;
+        let read = |text: &str| parse_settings_json(text).unwrap();
+        assert_eq!(read("{}"), Settings::default());
+        assert_eq!(read(r#"{"minimal": true, "theme": "light", "later": [1]}"#), Settings { minimal: true, theme: crate::notch::Theme::Light, ..Settings::default() });
+        let wrong = r#"{"minimal": 1, "lang": "xx", "robot": "no", "style": "x", "approve": null, "pages": "5", "glass_style": 2, "theme": "x", "glass_tint": true, "glass_blur": "9", "monitor": 3, "city": "nowhere", "unit": "k", "notes_cleared": -4}"#;
+        assert_eq!(read(wrong), Settings::default());
+        let far = read(r#"{"glass_tint": 250, "glass_blur": 99999, "pages": 0}"#);
+        assert_eq!((far.glass_tint, far.glass_blur, far.pages), (100, 100, ALL_PAGES));
+        for (raw, pages) in [("5", 5), ("65535", ALL_PAGES), ("1024", ALL_PAGES), ("70000", ALL_PAGES), ("-1", ALL_PAGES)] {
+            assert_eq!(read(&format!(r#"{{"pages": {raw}}}"#)).pages, pages, "{raw}");
+        }
+        for (raw, monitor) in [
+            (r#"" ALL ""#, Choice::All),
+            (r#""a|b""#, Choice::Selected(vec!["a".into(), "b".into()])),
+            (r#"["a|b", 1, " ", "A|B"]"#, Choice::Selected(vec!["a|b".into()])),
+            ("[]", Choice::Primary),
+        ] {
+            assert_eq!(read(&format!(r#"{{"monitor": {raw}}}"#)).monitor, monitor, "{raw}");
+        }
+        for text in ["", "[]", "true", "minimal=1\n", "{\"minimal\": true"] {
+            assert!(parse_settings_json(text).is_err(), "{text:?}");
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("puw_notch_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     fn settings_survive_a_trip_through_a_file() {
-        let dir = std::env::temp_dir().join(format!("puw_notch_settings_{}", std::process::id()));
-        let path = dir.join("nested").join("settings.txt");
+        let dir = TempDir::new("settings_trip");
+        let path = dir.0.join("nested").join(SETTINGS_FILE);
         assert_eq!(load_settings_from(&path), Settings::default(), "no file yet");
-        let written = every_monitor_choice().map(|monitor| Settings { monitor, ..changed_settings() });
-        let read = written.each_ref().map(|s| {
-            save_settings_to(&path, s);
-            load_settings_from(&path)
-        });
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(read, written);
+        assert!(dir.files().is_empty(), "loading writes nothing");
+        for monitor in every_monitor_choice() {
+            let s = Settings { monitor, ..changed_settings() };
+            save_settings_to(&path, &s);
+            assert_eq!(load_settings_from(&path), s);
+        }
+    }
+
+    #[test]
+    fn an_old_settings_file_is_read_until_the_json_one_exists() {
+        let dir = TempDir::new("settings_legacy");
+        let (path, legacy) = (dir.0.join(SETTINGS_FILE), dir.0.join(LEGACY_SETTINGS_FILE));
+        let old = format!("minimal=1\nlang=en\npages=5\npages9=1\npages10=1\nmonitor={SIDE_MONITOR}|{MAIN_MONITOR}\n");
+        std::fs::write(&legacy, &old).unwrap();
+        let migrated = load_settings_from(&path);
+        assert_eq!(migrated, Settings { minimal: true, lang: crate::i18n::Lang::En, pages: 5, monitor: every_monitor_choice()[3].clone(), ..Settings::default() });
+        assert_eq!(load_settings_from(&legacy), migrated, "an old file opened directly is read too");
+        assert_eq!(dir.files(), [LEGACY_SETTINGS_FILE], "loading neither writes nor deletes");
+        save_settings_to(&path, &migrated);
+        assert_eq!(load_settings_from(&path), migrated);
+        save_settings_to(&path, &changed_settings());
+        assert_eq!(load_settings_from(&path), changed_settings(), "the json file wins");
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), old, "the old file is left alone");
+    }
+
+    #[test]
+    fn a_broken_json_file_falls_back_to_the_old_file_or_the_defaults() {
+        let dir = TempDir::new("settings_broken");
+        let (path, legacy) = (dir.0.join(SETTINGS_FILE), dir.0.join(LEGACY_SETTINGS_FILE));
+        let broken: [&[u8]; 4] = [b"{\"minimal\": true,", b" \r\n{]", b"\xef\xbb\xbf{\"a\"", b"{\"lang\": \"\xff\"}"];
+        for bytes in broken {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(load_settings_from(&path), Settings::default(), "{bytes:?}");
+        }
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(load_settings_from(&path), Settings::default());
+        std::fs::write(&legacy, "minimal=1\n").unwrap();
+        for bytes in broken {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(load_settings_from(&path), Settings { minimal: true, ..Settings::default() }, "{bytes:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "loading never rewrites the file");
+        }
+        std::fs::write(&legacy, "{").unwrap();
+        assert_eq!(load_settings_from(&legacy), Settings::default());
+    }
+
+    #[test]
+    fn saving_over_a_file_replaces_it_and_leaves_no_temporary_one() {
+        let dir = TempDir::new("settings_replace");
+        let path = dir.0.join(SETTINGS_FILE);
+        std::fs::write(&path, "x".repeat(10_000)).unwrap();
+        for s in [changed_settings(), Settings::default()] {
+            save_settings_to(&path, &s);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format_settings_json(&s));
+            assert_eq!(dir.files(), [SETTINGS_FILE]);
+        }
     }
 
     #[test]
