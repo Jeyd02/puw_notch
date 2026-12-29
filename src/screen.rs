@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WPARAM};
+use windows::core::{w, BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -149,6 +150,136 @@ pub fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+pub fn normalize_app_key(raw: &str) -> Option<String> {
+    let name = raw.trim().rsplit(['\\', '/']).next()?.trim();
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
+}
+
+pub fn normalize_app_list<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut list = Vec::new();
+    for key in items.filter_map(normalize_app_key) {
+        if !list.contains(&key) {
+            list.push(key);
+        }
+    }
+    list
+}
+
+pub fn toggle_app(list: &[String], exe: &str) -> Vec<String> {
+    let mut list = normalize_app_list(list.iter().map(String::as_str));
+    if let Some(key) = normalize_app_key(exe) {
+        match list.iter().position(|app| *app == key) {
+            Some(at) => { list.remove(at); }
+            None => list.push(key),
+        }
+    }
+    list
+}
+
+pub fn app_allowed(exe: Option<&str>, allowlist: &[String]) -> bool {
+    exe.and_then(normalize_app_key).is_some_and(|key| allowlist.iter().any(|app| normalize_app_key(app).as_ref() == Some(&key)))
+}
+
+struct Process(HANDLE);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
+}
+
+const UWP_HOST: &str = "applicationframehost.exe";
+
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+fn process_exe(pid: u32) -> Option<String> {
+    let process = Process(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n) }.ok()?;
+    normalize_app_key(&String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+struct HostedChild {
+    host: u32,
+    found: Option<u32>,
+}
+
+unsafe extern "system" fn on_child(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let search = &mut *(lp.0 as *mut HostedChild);
+    search.found = window_pid(hwnd).filter(|pid| *pid != search.host);
+    search.found.is_none().into()
+}
+
+fn hosted_pid(hwnd: HWND, host: u32) -> Option<u32> {
+    let mut search = HostedChild { host, found: None };
+    unsafe { let _ = EnumChildWindows(Some(hwnd), Some(on_child), LPARAM(&mut search as *mut HostedChild as isize)); }
+    search.found
+}
+
+pub fn window_exe(hwnd: HWND) -> Option<String> {
+    let pid = window_pid(hwnd)?;
+    let exe = process_exe(pid)?;
+    if exe != UWP_HOST {
+        return Some(exe);
+    }
+    hosted_pid(hwnd, pid).and_then(process_exe).or(Some(exe))
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n]).trim().to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningApp {
+    pub exe: String,
+    pub title: String,
+}
+
+fn is_listed_window(hwnd: HWND, own: &[HWND]) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    !hwnd.is_invalid()
+        && !own.contains(&hwnd)
+        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        && (style & WS_EX_TOOLWINDOW.0 == 0 || style & WS_EX_APPWINDOW.0 != 0)
+        && !is_overlay(hwnd)
+        && !SHELL_CLASSES.contains(&class_name(hwnd).as_str())
+        && !is_cloaked(hwnd)
+}
+
+pub fn running_apps(own: &[HWND]) -> Vec<RunningApp> {
+    let mut apps: Vec<RunningApp> = Vec::new();
+    for hwnd in windows_top_to_bottom().filter(|w| is_listed_window(*w, own)) {
+        let title = window_title(hwnd);
+        if title.is_empty() {
+            continue;
+        }
+        if let Some(exe) = window_exe(hwnd).filter(|exe| apps.iter().all(|app| app.exe != *exe)) {
+            apps.push(RunningApp { exe, title });
+        }
+    }
+    apps.sort_by(|a, b| a.exe.cmp(&b.exe));
+    apps
+}
+
+pub fn merge_app_items(running: &[RunningApp], saved: &[String], not_running_note: &str) -> Vec<(String, Option<String>)> {
+    let open = running.iter().map(|app| (app.exe.as_str(), app.title.as_str()));
+    let closed = saved.iter().map(|exe| (exe.as_str(), not_running_note));
+    let mut items = std::collections::BTreeMap::new();
+    for (exe, note) in open.chain(closed) {
+        if let Some(key) = normalize_app_key(exe) {
+            items.entry(key).or_insert_with(|| Some(note.to_string()));
+        }
+    }
+    items.into_iter().collect()
+}
+
 fn ask_shell_fullscreen() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE)
 }
@@ -200,6 +331,7 @@ fn monitor_is_fullscreen(monitor: RECT, windows: &[TopWindow], fg_rect: Option<R
 
 pub struct Snapshot {
     fg: Option<(HWND, RECT)>,
+    fg_exe: Option<String>,
     fg_monitor: Option<RECT>,
     windows: Vec<TopWindow>,
     shell_fullscreen: bool,
@@ -246,7 +378,7 @@ fn windows_top_to_bottom() -> impl Iterator<Item = HWND> {
     std::iter::successors(top, |w| unsafe { GetWindow(*w, GW_HWNDNEXT) }.ok()).take_while(|w| !w.is_invalid()).take(WALK_MAX)
 }
 
-pub fn snapshot(own: &[HWND]) -> Snapshot {
+pub fn snapshot(own: &[HWND], resolve_fg_exe: bool) -> Snapshot {
     let front = Some(unsafe { GetForegroundWindow() }).filter(|fg| is_app_window(*fg, own));
     let windows = windows_top_to_bottom()
         .filter(|w| is_app_window(*w, own) && (front == Some(*w) || !is_overlay(*w)) && !is_cloaked(*w))
@@ -257,13 +389,14 @@ pub fn snapshot(own: &[HWND]) -> Snapshot {
         .collect();
     Snapshot {
         fg: front.and_then(|fg| Some((fg, window_rect(fg)?))),
+        fg_exe: front.filter(|_| resolve_fg_exe).and_then(window_exe),
         fg_monitor: front.and_then(|fg| crate::monitor::handle_rect(unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) })),
         windows,
         shell_fullscreen: shell_says_fullscreen(),
     }
 }
 
-pub fn check(snap: &Snapshot, center_x: i32, monitor: RECT, scale: f32, pill_w: f32, sample: bool, last: &mut Option<(isize, RECT)>, other_fullscreen: bool) -> Check {
+pub fn check(snap: &Snapshot, center_x: i32, monitor: RECT, scale: f32, pill_w: f32, sample: bool, last: &mut Option<(isize, RECT)>, other_fullscreen: bool, stay_over: &[String]) -> Check {
     if monitor_is_fullscreen(monitor, &snap.windows, snap.fg.map(|(_, r)| r), snap.fg_monitor, snap.shell_fullscreen, other_fullscreen) {
         return Check::Fullscreen;
     }
@@ -277,7 +410,7 @@ pub fn check(snap: &Snapshot, center_x: i32, monitor: RECT, scale: f32, pill_w: 
     if !still {
         return Check::Settling;
     }
-    if !reaches_pill(r, center_x, monitor.top, scale, pill_w) {
+    if !reaches_pill(r, center_x, monitor.top, scale, pill_w) || app_allowed(snap.fg_exe.as_deref(), stay_over) {
         return Check::Busy(false);
     }
     let half = (body_half(pill_w) * scale) as i32;
@@ -301,7 +434,7 @@ fn reaches_pill(r: RECT, center_x: i32, top: i32, scale: f32, pill_w: f32) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{always_busy, body_half, clip_span, covers_monitor, deciding_window, is_empty_title, monitor_is_fullscreen, overhangs_monitor, reaches_pill, TopWindow, HTCAPTION};
+    use super::{always_busy, app_allowed, body_half, check, clip_span, covers_monitor, deciding_window, is_empty_title, merge_app_items, monitor_is_fullscreen, normalize_app_key, normalize_app_list, overhangs_monitor, reaches_pill, toggle_app, window_exe, Check, RunningApp, Snapshot, TopWindow, HTCAPTION};
     use windows::Win32::Foundation::{HWND, RECT};
 
     #[test]
@@ -455,18 +588,106 @@ mod tests {
         assert_eq!(clip_span(900, 903, 0, 1920), None, "too narrow to tell anything");
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn an_app_is_known_by_its_lowercase_file_name() {
+        for raw in ["Code.exe", "  code.EXE ", r"C:\Program Files\VS Code\Code.exe", "C:/Apps/Code.exe", r"C:\Apps/ code.exe "] {
+            assert_eq!(normalize_app_key(raw).as_deref(), Some("code.exe"), "{raw:?}");
+        }
+        for raw in ["", "  \r\n", r"C:\Apps\", "C:/Apps/ "] {
+            assert_eq!(normalize_app_key(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn an_app_list_loses_blanks_and_repeats_but_keeps_its_order() {
+        let raw = ["Zed.exe", " ", r"C:\Apps\Code.exe", "", "zed.EXE", "code.exe", "a.exe"];
+        assert_eq!(normalize_app_list(raw.into_iter()), names(&["zed.exe", "code.exe", "a.exe"]));
+        assert!(normalize_app_list([].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn toggling_an_app_adds_it_at_the_end_or_takes_every_spelling_of_it_out() {
+        let list = names(&["Zed.exe", r"C:\Apps\Code.exe", "code.exe"]);
+        assert_eq!(toggle_app(&list, "CODE.exe"), names(&["zed.exe"]));
+        assert_eq!(toggle_app(&list, r"D:\A.exe"), names(&["zed.exe", "code.exe", "a.exe"]));
+        assert_eq!(toggle_app(&[], "A.exe"), names(&["a.exe"]));
+        assert_eq!(toggle_app(&list, " "), names(&["zed.exe", "code.exe"]), "a blank name changes nothing");
+    }
+
+    #[test]
+    fn an_app_is_allowed_whatever_the_case_or_folder_it_is_listed_with() {
+        let list = names(&["", r"C:\Apps\Code.EXE", "zed.exe"]);
+        assert!(app_allowed(Some("code.exe"), &list));
+        assert!(app_allowed(Some(r"D:\Zed.exe"), &list));
+        assert!(!app_allowed(Some("code"), &list), "the whole file name counts");
+        assert!(!app_allowed(Some(""), &list), "a blank name never matches a blank entry");
+        assert!(!app_allowed(None, &list));
+        assert!(!app_allowed(Some("code.exe"), &[]));
+    }
+
+    #[test]
+    fn the_app_picker_keeps_one_order_whether_an_app_is_ticked_or_not() {
+        let app = |exe: &str, title: &str| RunningApp { exe: exe.into(), title: title.into() };
+        let running = [app("zed.exe", "main.rs"), app("code.exe", "notes"), app("Code.exe", "second window")];
+        let row = |exe: &str, note: &str| (exe.to_string(), Some(note.to_string()));
+        let open = [row("code.exe", "notes"), row("zed.exe", "main.rs")];
+        assert_eq!(merge_app_items(&running, &[], "Closed"), open);
+        for ticked in [&["zed.exe"][..], &["ZED.exe", "code.exe"]] {
+            assert_eq!(merge_app_items(&running, &names(ticked), "Closed"), open, "{ticked:?}");
+        }
+        let saved = names(&["Word.exe", "zed.exe", "a.exe", "word.exe", " "]);
+        assert_eq!(merge_app_items(&running, &saved, "Closed"), [row("a.exe", "Closed"), open[0].clone(), row("word.exe", "Closed"), open[1].clone()]);
+        assert_eq!(merge_app_items(&[], &[], "Closed"), []);
+    }
+
+    #[test]
+    fn a_listed_app_keeps_the_full_notch_over_its_window_but_not_over_its_fullscreen_one() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), super::w!("STATIC"), None, WS_POPUP, 0, 0, 100, 100, None, None, None, None) }.unwrap();
+        let snap = |r: RECT, exe: Option<&str>| Snapshot { fg: Some((hwnd, r)), fg_exe: exe.map(str::to_string), fg_monitor: Some(MAIN), windows: vec![TopWindow { hwnd, ..window(r) }], shell_fullscreen: false };
+        let seen = |snap: &Snapshot, sample: bool, list: &[&str]| {
+            let mut last = None;
+            let mut ask = || check(snap, 1920, MAIN, 1.0, 150.0, sample, &mut last, false, &names(list));
+            (ask(), ask())
+        };
+        let touching = rect(1000, 0, 3000, 1500);
+        let listed = snap(touching, Some("code.exe"));
+        let kept = seen(&listed, true, &["zed.exe", "Code.exe"]);
+        let others = [seen(&listed, true, &[]), seen(&listed, true, &["zed.exe"]), seen(&snap(touching, None), true, &["code.exe"])];
+        let fullscreen = seen(&snap(MAIN, Some("code.exe")), true, &["code.exe"]);
+        let exe = window_exe(hwnd);
+        unsafe { DestroyWindow(hwnd).unwrap() };
+        assert!(matches!(kept, (Check::Settling, Check::Busy(false))));
+        for other in others {
+            assert!(matches!(other, (Check::Settling, Check::Busy(true))), "an app that is not listed still shrinks the notch");
+        }
+        assert!(matches!(fullscreen, (Check::Fullscreen, Check::Fullscreen)));
+        assert_eq!(exe, normalize_app_key(&std::env::current_exe().unwrap().to_string_lossy()));
+        assert_eq!(window_exe(HWND::default()), None);
+    }
+
     #[test]
     #[ignore]
     fn every_connected_monitor_is_checked_for_fullscreen_windows() {
         unsafe { let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
         let asked = std::time::Instant::now();
-        let snap = super::snapshot(&[]);
-        println!("{} windows in {:?}, foreground {:?} on {:?}", snap.windows.len(), asked.elapsed(), snap.fg.map(|(fg, _)| super::class_name(fg)), snap.fg_monitor);
+        let snap = super::snapshot(&[], true);
+        println!("{} windows in {:?}, foreground {:?} of {:?} on {:?}", snap.windows.len(), asked.elapsed(), snap.fg.map(|(fg, _)| super::class_name(fg)), snap.fg_exe, snap.fg_monitor);
         for w in &snap.windows {
             println!("  {} {:?} zoomed {}", super::class_name(w.hwnd), w.rect, w.zoomed);
         }
         for m in crate::monitor::enumerate() {
             println!("{}: covered by {:?}", m.label(), snap.covering(m.rect).map(super::class_name));
+        }
+        let asked = std::time::Instant::now();
+        let apps = super::running_apps(&[]);
+        println!("{} apps in {:?}", apps.len(), asked.elapsed());
+        for app in apps {
+            println!("  {}", app.exe);
         }
     }
 }

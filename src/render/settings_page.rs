@@ -478,7 +478,7 @@ mod tests {
     use super::*;
     use crate::notch::Style;
     use crate::render::Page;
-    use crate::settings_win::{lang_menu, view_parts, Model, MonitorItem, HEIGHT, SECTIONS, WIDTH};
+    use crate::settings_win::{lang_menu, view_parts, AppItem, Model, MonitorItem, HEIGHT, SECTIONS, WIDTH};
 
     #[test]
     #[ignore = "writes target/settings-<n>.bmp: every section of the settings window, the Look page also scrolled"]
@@ -493,7 +493,12 @@ mod tests {
                 MonitorItem { id: "main".into(), label: format!("AW3225QF · 3840×2160 ({})", crate::i18n::tr("chính", "primary")), note: Some("150%".into()) },
                 MonitorItem { id: "side".into(), label: "XF273U W2 · 2560×1440".into(), note: Some("100%".into()) },
             ];
-            let mut model = Model { minimal: false, robot: true, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: crate::notch::HudSize::Normal, pages: 0x1FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, autostart: true, lang, hooks: [true, false, true], hook_error: Some("Codex: chưa cài trên máy này (không thấy thư mục cấu hình)".into()), monitor: crate::monitor::Choice::Selected(vec!["side".into()]), monitors, monitor_missing: false, monitor_fallback: false };
+            let apps = vec![
+                AppItem { exe: "chrome.exe".into(), note: Some("GitHub".into()) },
+                AppItem { exe: "code.exe".into(), note: Some("main.rs".into()) },
+                AppItem { exe: "zed.exe".into(), note: Some(crate::i18n::tr("Không chạy", "Not running").into()) },
+            ];
+            let mut model = Model { minimal: false, robot: true, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: crate::notch::HudSize::Normal, pages: 0x1FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, autostart: true, lang, hooks: [true, false, true], hook_error: Some("Codex: chưa cài trên máy này (không thấy thư mục cấu hình)".into()), monitor: crate::monitor::Choice::Selected(vec!["side".into()]), monitors, monitor_missing: false, monitor_fallback: false, stay_over: vec!["zed.exe".into()], stay_over_apps: apps };
             let mut renderer = Renderer::new().unwrap();
             renderer.grab = true;
             let mut shots: Vec<(Section, f32)> = SECTIONS.into_iter().map(|s| (s, 0.0)).collect();

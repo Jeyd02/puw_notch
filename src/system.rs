@@ -231,11 +231,12 @@ pub struct Settings {
     pub glass_tint: u8,
     pub glass_blur: u8,
     pub monitor: crate::monitor::Choice,
+    pub stay_over: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, nav_always: false, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary }
+        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, nav_always: false, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() }
     }
 }
 
@@ -341,6 +342,11 @@ fn parse_settings_json(text: &str) -> Result<Settings, String> {
         } else {
             base.monitor
         },
+        stay_over: match root.get("stay_over") {
+            Some(J::Arr(items)) => crate::screen::normalize_app_list(items.iter().filter_map(J::str)),
+            Some(J::Str(raw)) => crate::screen::normalize_app_list(raw.split('|')),
+            _ => base.stay_over,
+        },
     })
 }
 
@@ -421,6 +427,10 @@ fn format_settings_json(s: &Settings) -> String {
     }
     if s.notes_cleared > 0 {
         root.set("notes_cleared", J::Num(s.notes_cleared.to_string()));
+    }
+    let stay_over = crate::screen::normalize_app_list(s.stay_over.iter().map(String::as_str));
+    if !stay_over.is_empty() {
+        root.set("stay_over", J::Arr(stay_over.into_iter().map(J::Str).collect()));
     }
     jsonedit::pretty(&root)
 }
@@ -672,7 +682,7 @@ mod tests {
 
     #[test]
     fn settings_file() {
-        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, nav_always: false, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary });
+        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, nav_always: false, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() });
         assert!(!parse_settings("glass=0\n").glass && parse_settings("minimal=0\n").glass, "glass on unless turned off");
         assert_eq!(parse_settings("theme=light\n").theme, crate::notch::Theme::Light);
         assert_eq!(parse_settings("theme=nonsense\n").theme, crate::notch::Theme::System, "an unknown tone falls back to following Windows");
@@ -736,6 +746,7 @@ mod tests {
             glass_tint: 80,
             glass_blur: 75,
             monitor: crate::monitor::Choice::Selected(vec![SIDE_MONITOR.into()]),
+            stay_over: vec!["code.exe".into(), "applicationframehost.exe".into()],
         }
     }
 
@@ -792,7 +803,7 @@ mod tests {
             items.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
         };
         assert_eq!(keys(&Settings::default()), always);
-        assert_eq!(keys(&changed_settings()), [&always[..], &["city", "unit", "notes_cleared"]].concat());
+        assert_eq!(keys(&changed_settings()), [&always[..], &["city", "unit", "notes_cleared", "stay_over"]].concat());
         let json = json_of(&Settings { glass_tint: 250, glass_blur: 101, ..changed_settings() });
         assert_eq!(json.get("version").and_then(J::num), Some("1"));
         assert_eq!(json.get("lang").and_then(J::str), Some("ja"));
@@ -804,12 +815,35 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_the_notch_stays_over_are_written_as_clean_names_and_left_out_when_there_are_none() {
+        let shown = |apps: &[&str]| json_of(&Settings { stay_over: apps.iter().map(|app| app.to_string()).collect(), ..Settings::default() }).get("stay_over").cloned();
+        assert_eq!(shown(&[]), None);
+        assert_eq!(shown(&[" ", ""]), None);
+        assert_eq!(shown(&["Zed.exe", r"C:\Apps\Code.exe", " ", "ZED.EXE"]), Some(J::Arr(vec![J::Str("zed.exe".into()), J::Str("code.exe".into())])));
+    }
+
+    #[test]
+    fn the_apps_the_notch_stays_over_are_read_from_a_list_or_one_line() {
+        for (raw, apps) in [
+            (r#"["Zed.exe", 1, "C:\\Apps\\Code.exe", " ", "zed.EXE", null]"#, &["zed.exe", "code.exe"][..]),
+            (r#""Zed.exe | C:/Apps/Code.exe||zed.exe""#, &["zed.exe", "code.exe"]),
+            (r#""code.exe""#, &["code.exe"]),
+            ("[]", &[]),
+            (r#""""#, &[]),
+            ("true", &[]),
+        ] {
+            assert_eq!(parse_settings_json(&format!(r#"{{"stay_over": {raw}}}"#)).unwrap().stay_over, apps, "{raw}");
+        }
+        assert!(parse_settings("stay_over=code.exe\n").stay_over.is_empty(), "the old text file never had it");
+    }
+
+    #[test]
     fn missing_or_wrong_json_fields_keep_their_defaults() {
         use crate::monitor::Choice;
         let read = |text: &str| parse_settings_json(text).unwrap();
         assert_eq!(read("{}"), Settings::default());
         assert_eq!(read(r#"{"minimal": true, "theme": "light", "later": [1]}"#), Settings { minimal: true, theme: crate::notch::Theme::Light, ..Settings::default() });
-        let wrong = r#"{"minimal": 1, "lang": "xx", "robot": "no", "style": "x", "hud_size": "huge", "approve": null, "pages": "5", "nav_always": "yes", "glass_style": 2, "theme": "x", "glass_tint": true, "glass_blur": "9", "monitor": 3, "city": "nowhere", "unit": "k", "notes_cleared": -4}"#;
+        let wrong = r#"{"minimal": 1, "lang": "xx", "robot": "no", "style": "x", "hud_size": "huge", "approve": null, "pages": "5", "nav_always": "yes", "glass_style": 2, "theme": "x", "glass_tint": true, "glass_blur": "9", "monitor": 3, "city": "nowhere", "unit": "k", "notes_cleared": -4, "stay_over": {"code.exe": true}}"#;
         assert_eq!(read(wrong), Settings::default());
         let far = read(r#"{"glass_tint": 250, "glass_blur": 99999, "pages": 0}"#);
         assert_eq!((far.glass_tint, far.glass_blur, far.pages), (100, 100, ALL_PAGES));

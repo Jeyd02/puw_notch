@@ -186,6 +186,8 @@ struct App {
     minimal: bool,
     hud_size: notch::HudSize,
     nav_always: bool,
+    stay_over: Vec<String>,
+    listed_apps: Vec<settings_win::AppItem>,
     live: bool,
     work: OpenWork,
     monitor_choice: monitor::Choice,
@@ -579,7 +581,7 @@ impl App {
     }
 
     fn settings(&self) -> system::Settings {
-        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone() }
+        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone(), stay_over: self.stay_over.clone() }
     }
 
     fn refresh_robot(&mut self) {
@@ -785,9 +787,20 @@ impl App {
         self.windows.iter_mut().for_each(NotchWin::log_panel);
     }
 
+    fn own_windows(&self) -> Vec<HWND> {
+        let settings = self.settings_win.as_ref().map(|win| win.hwnd);
+        let alert = self.task_alert.as_ref().map(|alert| alert.hwnd);
+        self.windows.iter().map(|w| w.hwnd).chain([self.host]).chain(settings).chain(alert).collect()
+    }
+
+    fn refresh_app_list(&mut self) {
+        let running = screen::running_apps(&self.own_windows());
+        let items = screen::merge_app_items(&running, &self.stay_over, tr("Không chạy", "Not running"));
+        self.listed_apps = items.into_iter().map(|(exe, note)| settings_win::AppItem { exe, note }).collect();
+    }
+
     fn check_screens(&mut self) {
-        let own: Vec<HWND> = self.windows.iter().map(|w| w.hwnd).chain([self.host]).collect();
-        let snap = screen::snapshot(&own);
+        let snap = screen::snapshot(&self.own_windows(), !self.stay_over.is_empty());
         let covered: Vec<RECT> = self.monitors.iter().map(|m| m.rect).filter(|r| snap.covering(*r).is_some()).collect();
         for at in 0..self.windows.len() {
             let w = &mut self.windows[at];
@@ -795,7 +808,7 @@ impl App {
             let pill_w = notch::target(Mode::Collapsed, w.notch.live)[0];
             let sample = w.notch.is_settled_rest();
             let elsewhere = covered.iter().any(|r| *r != w.monitor);
-            match screen::check(&snap, cx, w.monitor, w.scale, pill_w, sample, &mut w.last_foreground, elsewhere) {
+            match screen::check(&snap, cx, w.monitor, w.scale, pill_w, sample, &mut w.last_foreground, elsewhere, &self.stay_over) {
                 screen::Check::Fullscreen => {
                     let by = snap.covering(self.windows[at].monitor);
                     self.set_hidden(at, true, by);
@@ -1930,6 +1943,14 @@ impl App {
                     self.choose_monitor(monitor::toggled(&self.monitor_choice, &id));
                 }
             }
+            Action::StayOver(index) => {
+                let shown = self.settings_win.as_ref().and_then(|win| win.model.stay_over_apps.get(index));
+                if let Some(exe) = shown.or_else(|| self.listed_apps.get(index)).map(|app| app.exe.clone()) {
+                    self.stay_over = screen::toggle_app(&self.stay_over, &exe);
+                    system::save_settings(self.settings());
+                    self.check_screens();
+                }
+            }
             Action::Robot => {
                 self.robot_on = !self.robot_on;
                 system::save_settings(self.settings());
@@ -1941,6 +1962,7 @@ impl App {
             }
             Action::Lang(lang) => {
                 i18n::set_lang(lang);
+                self.refresh_app_list();
                 system::save_settings(self.settings());
                 (self.time, self.date) = system::clock();
                 self.redraw_all();
@@ -1985,11 +2007,14 @@ impl App {
             monitors: self.monitors.iter().map(|m| settings_win::MonitorItem { id: m.id.clone(), label: m.label(), note: Some(format!("{}%", m.scale_percent())) }).collect(),
             monitor_missing: self.monitors_missing > 0,
             monitor_fallback: self.monitor_fallback,
+            stay_over: self.stay_over.clone(),
+            stay_over_apps: self.listed_apps.clone(),
         }
     }
 
     fn open_settings(&mut self) {
         self.list_monitors();
+        self.refresh_app_list();
         self.refresh_settings_win();
         if let Some(win) = &self.settings_win {
             unsafe {
@@ -2029,7 +2054,7 @@ impl App {
             other => {
                 self.hook_error = None;
                 self.apply_setting(other);
-                let flips = !matches!(other, settings_win::Action::HudSize(_) | settings_win::Action::Autostart | settings_win::Action::MonitorPrimary | settings_win::Action::MonitorAll | settings_win::Action::Monitor(_));
+                let flips = !matches!(other, settings_win::Action::HudSize(_) | settings_win::Action::Autostart | settings_win::Action::MonitorPrimary | settings_win::Action::MonitorAll | settings_win::Action::Monitor(_) | settings_win::Action::StayOver(_));
                 if self.hook_error.is_none() && flips {
                     if let Some(win) = &mut self.settings_win {
                         win.flipped(other);
@@ -3371,6 +3396,8 @@ fn run() -> windows::core::Result<()> {
             minimal: settings.minimal,
             hud_size: settings.hud_size,
             nav_always: settings.nav_always,
+            stay_over: settings.stay_over.clone(),
+            listed_apps: Vec::new(),
             live: false,
             work: OpenWork::default(),
             monitor_choice: settings.monitor.clone(),

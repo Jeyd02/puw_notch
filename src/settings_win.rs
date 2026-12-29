@@ -140,6 +140,7 @@ pub enum Action {
     Approve,
     VolumeKeys,
     Activity,
+    StayOver(usize),
     Autostart,
     MonitorPrimary,
     MonitorAll,
@@ -161,6 +162,12 @@ pub enum SliderKind {
 pub struct MonitorItem {
     pub id: String,
     pub label: String,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppItem {
+    pub exe: String,
     pub note: Option<String>,
 }
 
@@ -189,6 +196,8 @@ pub struct Model {
     pub monitors: Vec<MonitorItem>,
     pub monitor_missing: bool,
     pub monitor_fallback: bool,
+    pub stay_over: Vec<String>,
+    pub stay_over_apps: Vec<AppItem>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -379,6 +388,16 @@ fn features(m: &Model) -> Vec<Item> {
     if let Some(error) = &m.hook_error {
         items.push(Item::Notice { text: error.clone(), error: true });
     }
+    items.push(Item::Heading { text: tr("Giữ nguyên kích thước trên ứng dụng", "Stay full size over apps"), aside: None });
+    items.push(Item::Notice { text: tr("Chọn ứng dụng không làm notch thu lại, hoặc sửa stay_over ở settings.json.", "Pick apps that never shrink the notch, or edit stay_over in settings.json.").into(), error: false });
+    items.extend(m.stay_over_apps.iter().enumerate().map(|(i, app)| Item::Pick {
+        label: app.exe.clone(),
+        note: app.note.clone(),
+        glyph: Some(ICON_APP),
+        on: crate::screen::app_allowed(Some(&app.exe), &m.stay_over),
+        multi: true,
+        action: Action::StayOver(i),
+    }));
     items
 }
 
@@ -388,6 +407,7 @@ fn connect(m: &Model, hook: Hook, label: &'static str, note: &'static str) -> It
 }
 
 const ICON_DISPLAY: &str = "\u{E7F4}";
+const ICON_APP: &str = "\u{E737}";
 
 fn system(m: &Model) -> Vec<Item> {
     let mut items = vec![
@@ -778,7 +798,7 @@ mod tests {
     const SIDE_ID: &str = r"\\?\DISPLAY#ACR0B0E#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
     fn model() -> Model {
-        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, autostart: true, lang: Lang::Vi, hooks: [false; 3], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false }
+        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, autostart: true, lang: Lang::Vi, hooks: [false; 3], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false, stay_over: Vec::new(), stay_over_apps: three_apps() }
     }
 
     fn two_monitors() -> Vec<MonitorItem> {
@@ -788,8 +808,20 @@ mod tests {
         ]
     }
 
+    fn three_apps() -> Vec<AppItem> {
+        vec![
+            AppItem { exe: "chrome.exe".into(), note: Some("GitHub".into()) },
+            AppItem { exe: "code.exe".into(), note: Some("main.rs".into()) },
+            AppItem { exe: "zed.exe".into(), note: Some("Không chạy".into()) },
+        ]
+    }
+
     fn picks(m: &Model) -> Vec<(String, bool, bool, Action)> {
-        section_items(Section::System, m).into_iter().filter_map(|i| match i { Item::Pick { label, on, multi, action, .. } => Some((label, on, multi, action)), _ => None }).collect()
+        picks_in(Section::System, m)
+    }
+
+    fn picks_in(section: Section, m: &Model) -> Vec<(String, bool, bool, Action)> {
+        section_items(section, m).into_iter().filter_map(|i| match i { Item::Pick { label, on, multi, action, .. } => Some((label, on, multi, action)), _ => None }).collect()
     }
 
     fn ticked(m: &Model) -> Vec<bool> {
@@ -850,6 +882,37 @@ mod tests {
         (m.monitor, m.monitor_fallback) = (chosen(&["gone", SIDE_ID]), false);
         assert_eq!(ticked(&m), [false, false, false, true]);
         assert!(matches!(&notices(&m)[..], [text] if text.contains("Sẽ dùng lại")), "shown on the others meanwhile");
+    }
+
+    #[test]
+    fn the_features_page_ends_with_the_apps_the_notch_stays_full_size_over() {
+        let mut m = model();
+        let rows = |on: [bool; 3]| [("chrome.exe".to_string(), on[0], true, Action::StayOver(0)), ("code.exe".to_string(), on[1], true, Action::StayOver(1)), ("zed.exe".to_string(), on[2], true, Action::StayOver(2))];
+        assert_eq!(picks_in(Section::Features, &m), rows([false; 3]));
+        m.stay_over = vec![r"C:\Apps\Code.exe".into(), "zed.exe".into(), "closed.exe".into()];
+        assert_eq!(picks_in(Section::Features, &m), rows([false, true, true]), "ticking moves no row");
+        m.hook_error = Some("x".into());
+        let items = section_items(Section::Features, &m);
+        let at = items.iter().position(|i| matches!(i, Item::Heading { text: "Giữ nguyên kích thước trên ứng dụng", .. })).unwrap();
+        assert!(matches!(items[at - 1], Item::Notice { error: true, .. }), "below the AI hooks and their error");
+        assert!(matches!(&items[at + 1], Item::Notice { text, error: false } if text.contains("stay_over")));
+        assert_eq!(items.len(), at + 5);
+        m.stay_over_apps.clear();
+        assert!(picks_in(Section::Features, &m).is_empty());
+    }
+
+    #[test]
+    fn a_click_on_an_app_row_gives_its_place_in_the_list() {
+        let m = model();
+        let (placed, max) = view_parts(Section::Features, &m);
+        let rows: Vec<&Placed> = placed.iter().filter(|p| matches!(p.item, Item::Pick { .. })).collect();
+        assert_eq!(rows.len(), 3);
+        assert!(max > 0.0);
+        for (i, row) in rows.iter().enumerate() {
+            for x in [row.rect.x + 20.0, row.rect.x + row.rect.w - 20.0] {
+                assert_eq!(hit_at(Section::Features, &m, x, row.rect.y + 10.0 - max, max, false), Some(Action::StayOver(i)));
+            }
+        }
     }
 
     #[test]
