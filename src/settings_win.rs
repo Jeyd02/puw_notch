@@ -140,6 +140,7 @@ pub enum Action {
     Approve,
     VolumeKeys,
     Activity,
+    OpenApps,
     StayOver(usize),
     Autostart,
     MonitorPrimary,
@@ -188,9 +189,10 @@ pub struct Model {
     pub approve: bool,
     pub volume_keys: bool,
     pub activity: bool,
+    pub open_apps: bool,
     pub autostart: bool,
     pub lang: Lang,
-    pub hooks: [bool; 3],
+    pub hooks: [bool; 4],
     pub hook_error: Option<String>,
     pub monitor: monitor::Choice,
     pub monitors: Vec<MonitorItem>,
@@ -377,10 +379,12 @@ fn features(m: &Model) -> Vec<Item> {
         Item::Switch { label: tr("Duyệt ngay trên notch", "Approve on the notch"), note: Some(tr("Trả lời yêu cầu của Claude, Codex và Antigravity ở banner", "Answer Claude, Codex and Antigravity requests on the banner")), glyph: Some("\u{E73E}"), on: m.approve, action: Action::Approve },
         Item::Switch { label: tr("Ẩn bảng âm lượng của Windows", "Hide Windows volume popup"), note: Some(tr("Chỉ hiện banner âm lượng của notch", "Only the notch shows the volume banner")), glyph: Some("\u{E767}"), on: m.volume_keys, action: Action::VolumeKeys },
         Item::Switch { label: tr("Tác vụ nền trực tiếp", "Live activities"), note: Some(tr("Tải file, sao chép và các việc đang chạy", "File downloads, copies and other running jobs")), glyph: Some("\u{E896}"), on: m.activity, action: Action::Activity },
+        Item::Switch { label: tr("Mở ứng dụng nguồn khi bấm", "Open source apps on click"), note: Some(tr("Bấm vào nhạc, thời tiết, lịch, đồng hồ hoặc tác vụ để mở app", "Click music, weather, calendar, clock or activities to open their app")), glyph: Some("\u{E8A7}"), on: m.open_apps, action: Action::OpenApps },
     ];
     items.extend([
         Item::Heading { text: tr("Kết nối với app AI", "Connect AI apps"), aside: None },
         connect(m, Hook::ClaudeApprove, tr("Claude Code / Desktop: duyệt lệnh", "Claude Code / Desktop: approvals"), tr("Thêm hook vào ~/.claude/settings.json", "Adds a hook to ~/.claude/settings.json")),
+        connect(m, Hook::ClaudeUsage, tr("Claude Code: giới hạn trực tiếp", "Claude Code: live limits"), tr("Thêm statusLine vào ~/.claude/settings.json để cập nhật hạn mức", "Adds statusLine to ~/.claude/settings.json for live limits")),
         connect(m, Hook::Codex, tr("Codex: duyệt lệnh", "Codex: approvals"), tr("Bật xong, gõ /hooks trong Codex để tin cậy", "After turning on, type /hooks in Codex to trust it")),
         connect(m, Hook::Antigravity, tr("Antigravity: duyệt lệnh", "Antigravity: approvals"), tr("Thêm hook vào ~/.gemini/config/hooks.json", "Adds a hook to ~/.gemini/config/hooks.json")),
     ]);
@@ -798,7 +802,7 @@ mod tests {
     const SIDE_ID: &str = r"\\?\DISPLAY#ACR0B0E#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
     fn model() -> Model {
-        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, autostart: true, lang: Lang::Vi, hooks: [false; 3], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false, stay_over: Vec::new(), stay_over_apps: three_apps() }
+        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, open_apps: false, autostart: true, lang: Lang::Vi, hooks: [false; 4], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false, stay_over: Vec::new(), stay_over_apps: three_apps() }
     }
 
     fn two_monitors() -> Vec<MonitorItem> {
@@ -899,6 +903,26 @@ mod tests {
         assert_eq!(items.len(), at + 5);
         m.stay_over_apps.clear();
         assert!(picks_in(Section::Features, &m).is_empty());
+    }
+
+    #[test]
+    fn opening_apps_on_click_sits_under_live_activities_and_live_limits_under_the_claude_approvals() {
+        let mut m = model();
+        for on in [false, true] {
+            (m.open_apps, m.hooks) = (on, [false, on, false, false]);
+            let placed = place(section_items(Section::Features, &m));
+            for (action, above) in [(Action::OpenApps, Action::Activity), (Action::Connect(Hook::ClaudeUsage), Action::Connect(Hook::ClaudeApprove))] {
+                let at = placed.iter().position(|p| p.targets.iter().any(|t| t.1 == action)).unwrap();
+                assert!(matches!(placed[at].item, Item::Switch { on: shown, note: Some(_), .. } if shown == on), "{action:?}");
+                assert_eq!(placed[at - 1].targets[0].1, above);
+                let r = placed[at].rect;
+                for x in [r.x + 10.0, r.x + r.w - 20.0] {
+                    assert_eq!(hit_at(Section::Features, &m, x, r.y + r.h / 2.0, 0.0, false), Some(action));
+                }
+            }
+            let connected: Vec<bool> = placed.iter().filter_map(|p| match p.item { Item::Switch { on, action: Action::Connect(_), .. } => Some(on), _ => None }).collect();
+            assert_eq!(connected, [false, on, false, false], "each switch shows its own hook");
+        }
     }
 
     #[test]

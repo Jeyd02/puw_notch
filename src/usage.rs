@@ -298,10 +298,20 @@ fn newest_claude(status_line: Option<(i64, Vec<Bar>)>, app: Option<(i64, Vec<Bar
     }).filter(|(_, bars)| !bars.is_empty());
     match (status_line, app) {
         (Some((written, bars)), None) => Some((rolled(bars, now), written)),
+        (Some((written, bars)), Some((at, older))) if written >= at => {
+            let mut bars = rolled(bars, now);
+            for bar in older {
+                if bars.iter().all(|b| b.label != bar.label) {
+                    bars.push(bar);
+                }
+            }
+            bars.sort_by_key(|b| b.weekly);
+            Some((bars, written))
+        }
         (status_line, Some((at, mut bars))) => {
             for bar in &mut bars {
                 if let Some(o) = status_line.iter().flat_map(|(_, b)| b).find(|o| o.label == bar.label && o.resets_at > now) {
-                    (bar.resets_at, bar.used) = (o.resets_at, bar.used.max(o.used));
+                    bar.resets_at = o.resets_at;
                 }
             }
             Some((bars, at))
@@ -452,7 +462,7 @@ fn agy_cli_path() -> Option<PathBuf> {
     None
 }
 
-fn read_antigravity_cli() -> Option<Vec<Bar>> {
+fn read_antigravity_cli(force: bool) -> Option<Vec<Bar>> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -461,7 +471,7 @@ fn read_antigravity_cli() -> Option<Vec<Bar>> {
     if let Ok(cache) = CACHE.lock() {
         if let Some((at, ref bars)) = *cache {
             let ttl = if bars.is_some() { AGY_CLI_POLL } else { AGY_CLI_RETRY };
-            if at.elapsed() < ttl {
+            if !force && at.elapsed() < ttl {
                 return bars.clone();
             }
         }
@@ -487,7 +497,7 @@ fn read_antigravity_cli() -> Option<Vec<Bar>> {
     bars
 }
 
-fn read_antigravity() -> Option<Vec<Bar>> {
+fn read_antigravity(force: bool) -> Option<Vec<Bar>> {
     if let Some(server) = antigravity_server() {
         if let Some(raw) = server.call("RetrieveUserQuotaSummary", "{}") {
             let bars = some(parse_antigravity(&raw));
@@ -499,7 +509,7 @@ fn read_antigravity() -> Option<Vec<Bar>> {
             log_ag_err(&format!("RetrieveUserQuotaSummary failed on port {}", server.port));
         }
     }
-    read_antigravity_cli()
+    read_antigravity_cli(force)
 }
 
 fn post_local(port: u16, path: &str, token: &str, body: &str) -> Option<String> {
@@ -567,13 +577,13 @@ pub fn installed(app: App) -> bool {
     }
 }
 
-fn read_all() -> Snapshot {
+fn read_all(force: bool) -> Snapshot {
     let now = now_secs();
     let present = APPS.map(installed);
     let codex = if present[App::Codex as usize] { read_codex() } else { None };
     let claude = if present[App::Claude as usize] { read_claude() } else { None };
     Snapshot {
-        apps: [claude.as_ref().map(|(bars, _)| bars.clone()), codex.as_ref().map(|(bars, _, _)| rolled(bars.clone(), now)), if present[App::Antigravity as usize] { read_antigravity() } else { None }],
+        apps: [claude.as_ref().map(|(bars, _)| bars.clone()), codex.as_ref().map(|(bars, _, _)| rolled(bars.clone(), now)), if present[App::Antigravity as usize] { read_antigravity(force) } else { None }],
         present,
         plans: [None, codex.as_ref().and_then(|(_, plan, _)| plan.clone()), None],
         updated: [claude.map(|(_, at)| at), codex.map(|(_, _, at)| at), None],
@@ -583,6 +593,7 @@ fn read_all() -> Snapshot {
 pub struct Monitor {
     shared: Arc<Mutex<Snapshot>>,
     open: Arc<AtomicBool>,
+    force: Arc<AtomicBool>,
     thread: std::thread::Thread,
 }
 
@@ -590,22 +601,24 @@ impl Monitor {
     pub fn start(hwnd: HWND) -> Monitor {
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let open = Arc::new(AtomicBool::new(false));
-        let (mine, target, watching) = (shared.clone(), hwnd.0 as isize, open.clone());
+        let force = Arc::new(AtomicBool::new(false));
+        let (mine, target, watching, asked) = (shared.clone(), hwnd.0 as isize, open.clone(), force.clone());
         let thread = crate::system::spawn("usage", move || {
             unsafe { let _ = RoInitialize(RO_INIT_MULTITHREADED); }
             loop {
                 while !crate::render::page_shown(crate::render::Page::Usage) {
                     std::thread::park_timeout(Duration::from_secs(5));
                 }
-                let now = read_all();
+                let forced = asked.swap(false, Ordering::Relaxed);
+                let now = read_all(forced);
                 if let Ok(mut s) = mine.lock() {
-                    if *s != now {
+                    if *s != now || forced {
                         *s = now;
                         unsafe { let _ = PostMessageW(Some(HWND(target as _)), WM_USAGE, WPARAM(0), LPARAM(0)); }
                     }
                 }
                 let started = Instant::now();
-                loop {
+                while !asked.load(Ordering::Relaxed) {
                     let limit = if watching.load(Ordering::Relaxed) { POLL_OPEN } else { POLL };
                     match limit.checked_sub(started.elapsed()) {
                         Some(left) if !left.is_zero() => std::thread::park_timeout(left),
@@ -616,13 +629,18 @@ impl Monitor {
         })
         .thread()
         .clone();
-        Monitor { shared, open, thread }
+        Monitor { shared, open, force, thread }
     }
 
     pub fn set_page_open(&self, open: bool) {
         if self.open.swap(open, Ordering::Relaxed) != open {
             self.thread.unpark();
         }
+    }
+
+    pub fn refresh(&self) {
+        self.force.store(true, Ordering::Relaxed);
+        self.thread.unpark();
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -752,7 +770,7 @@ mod tests {
     #[test]
     #[ignore = "reads the apps open on this PC and prints what each shows"]
     fn reads_this_pc() {
-        let snap = read_all();
+        let snap = read_all(false);
         for app in APPS {
             println!("{}: {:?}", app.name(), snap.get(app));
         }
@@ -767,21 +785,54 @@ mod tests {
     }
 
     #[test]
-    fn the_larger_claude_reading_wins_and_borrows_reset_times() {
+    fn the_newer_claude_reading_wins_and_borrows_reset_times() {
         let bar = |label: &str, used, resets_at| Bar { label: label.into(), weekly: label == "Tuần", used, resets_at };
         let hook = Some((100, vec![bar("5 giờ", 10.0, 5000), bar("Tuần", 4.0, 9000)]));
         let app = Some((200, vec![bar("5 giờ", 30.0, 0), bar("Tuần", 8.0, 0)]));
         let both = newest_claude(hook.clone(), app.clone(), 300).unwrap().0;
         assert_eq!((both[0].used, both[0].resets_at, both[1].used, both[1].resets_at), (30.0, 5000, 8.0, 9000));
         let ahead = Some((250, vec![bar("5 giờ", 50.0, 5000), bar("Tuần", 4.0, 9000)]));
-        assert_eq!(newest_claude(ahead, app.clone(), 300).unwrap().0[0].used, 50.0, "a terminal that used more is later in the window");
+        assert_eq!(newest_claude(ahead, app.clone(), 300).unwrap().0[0].used, 50.0, "the terminal wrote last");
         let stale = Some((299, hook.clone().unwrap().1));
-        assert_eq!(newest_claude(stale, app.clone(), 300).unwrap().0[0].used, 30.0);
+        let (bars, at) = newest_claude(stale, app.clone(), 300).unwrap();
+        assert_eq!((bars[0].used, bars[1].used, at), (10.0, 4.0, 299), "written later: a larger old figure does not stay");
         assert_eq!(newest_claude(None, app.clone(), 300).unwrap().0[0].resets_at, 0);
         let (hours, at) = newest_claude(None, app.clone(), 200 + CLAUDE_FIVE_HOURS + 1).map(|(b, at)| (b.len(), at)).unwrap();
         assert_eq!((hours, at), (1, 200), "only the weekly figure");
         assert!(newest_claude(None, app, 200 + CLAUDE_SAMPLE_MAX_AGE + 1).is_none(), "a week old is not shown");
         assert!(newest_claude(None, None, 300).is_none());
+    }
+
+    #[test]
+    fn a_terminal_reading_after_a_reset_replaces_the_full_window_of_the_app() {
+        let bar = |label: &str, used, resets_at| Bar { label: label.into(), weekly: label == "Tuần", used, resets_at };
+        let app = Some((100, vec![bar("5 giờ", 80.0, 0), bar("Tuần", 40.0, 0)]));
+        let fresh = Some((200, vec![bar("5 giờ", 5.0, 18_200)]));
+        let (bars, at) = newest_claude(fresh.clone(), app.clone(), 210).unwrap();
+        assert_eq!((bars, at), (vec![bar("5 giờ", 5.0, 18_200), bar("Tuần", 40.0, 0)], 200), "only the missing week comes from the app");
+        let week = Some((200, vec![bar("Tuần", 41.0, 90_000)]));
+        assert_eq!(newest_claude(week, app.clone(), 210).unwrap().0, vec![bar("5 giờ", 80.0, 0), bar("Tuần", 41.0, 90_000)], "the short window stays first");
+        assert_eq!(newest_claude(fresh.clone(), app, 18_300).unwrap().0[0].used, 0.0, "its own reset passed");
+        let later = Some((300, vec![bar("5 giờ", 3.0, 0), bar("Tuần", 42.0, 0)]));
+        let (bars, at) = newest_claude(fresh, later, 310).unwrap();
+        assert_eq!((bars, at), (vec![bar("5 giờ", 3.0, 18_200), bar("Tuần", 42.0, 0)], 300), "the newer figure with the older reset time");
+    }
+
+    #[test]
+    fn a_refresh_wakes_the_reader_once() {
+        let force = Arc::new(AtomicBool::new(false));
+        let woke = force.clone();
+        let reader = std::thread::spawn(move || {
+            let started = Instant::now();
+            while !woke.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(20) {
+                std::thread::park_timeout(Duration::from_secs(20));
+            }
+            (woke.swap(false, Ordering::Relaxed), started.elapsed() < Duration::from_secs(10))
+        });
+        let monitor = Monitor { shared: Arc::default(), open: Arc::default(), force, thread: reader.thread().clone() };
+        monitor.refresh();
+        assert_eq!(reader.join().unwrap(), (true, true), "it does not sit out the poll interval");
+        assert!(!monitor.force.load(Ordering::Relaxed), "one ask is one read");
     }
 
     #[test]
@@ -800,7 +851,7 @@ mod tests {
             let _ = antigravity_server();
         }
         println!("antigravity_server (every 2 s): {:.2} ms per call", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
-        for (name, f) in [("claude", (|| { read_claude(); }) as fn()), ("codex", || { read_codex(); }), ("antigravity", || { read_antigravity(); })] {
+        for (name, f) in [("claude", (|| { read_claude(); }) as fn()), ("codex", || { read_codex(); }), ("antigravity", || { read_antigravity(false); })] {
             let t = Instant::now();
             for _ in 0..5 {
                 f();

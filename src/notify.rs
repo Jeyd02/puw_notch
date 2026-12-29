@@ -69,7 +69,19 @@ pub struct Toast {
     pub rows: Vec<Row>,
 }
 
+pub const PID_LINK: &str = "pid:";
+
 impl Toast {
+    pub fn link(&self, open_apps: bool) -> Option<&str> {
+        let open = self.open.as_deref().filter(|_| open_apps || self.pid().is_none());
+        let app = self.app_id.as_deref().filter(|id| open_apps && self.kind() == BannerKind::Notification && !id.trim().is_empty());
+        self.image.as_deref().or(open).or(app)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.open.as_deref().filter(|_| self.kind() == BannerKind::Status)?.strip_prefix(PID_LINK)?.parse().ok()
+    }
+
     pub fn kind(&self) -> BannerKind {
         if !self.choices.is_empty() {
             BannerKind::Approval

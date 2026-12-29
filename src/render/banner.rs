@@ -218,7 +218,7 @@ impl Renderer {
                         text(b, F_BADGE, rect(tr - 80.0 * s, 0.0, tr, nh + 4.0 * s), trail, grey(1.0, a))?;
                         tr -= 86.0 * s;
                     }
-                    let has_close = t.image.is_some() || t.open.is_some();
+                    let has_close = t.link(self.open_apps).is_some();
                     let mut badge_left = tr;
                     if has_close {
                         let b = banner_close(cx, s, v.size[0], self.style == notch::Style::Pill);

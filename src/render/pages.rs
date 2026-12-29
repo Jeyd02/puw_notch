@@ -42,7 +42,7 @@ impl Renderer {
                 };
                 let settings = if current { v.health.settings } else { None };
                 let hovered = if current { v.hovered } else { None };
-                let btns = page_buttons(cx, s, page, rows_of(page), scroll, settings, v.lyrics, self.nav_open);
+                let btns = page_buttons(cx, s, page, rows_of(page), scroll, settings, v.lyrics, self.nav_open, self.open_apps);
                 let rect_of = |b: Button| btns.iter().find(|(x, _)| *x == b).map(|(_, r)| *r);
                 let hover_disc = |b: Button| -> Result<()> {
                     if let (true, Some(r)) = (hovered == Some(b), rect_of(b)) {
@@ -132,7 +132,7 @@ impl Renderer {
                     Page::Music => self.draw_music(&text, &micon, &cover, &wx_icon, &player_icons, &fonts, &lyric_heights, &lyric_tops, v, l, tint, level, cl, s, a, hovered)?,
                     Page::Todo => self.draw_todo(&text, &width, &micon, &draw_input, &hover_disc, &row_tools, &row_hovered, &scrollbar, &time_color, &btns, v, lv, current, settings, (cl, cr), s, a, hovered)?,
                     Page::Notify => self.draw_notify(&text, &scrollbar, &btns, v, lv, current, &note_icons, (cl, cr), s, a, hovered)?,
-                    Page::Usage => self.draw_usage(&text, &width, &btns, (cl, cr), s, a, hovered)?,
+                    Page::Usage => self.draw_usage(&text, &width, &hover_disc, &btns, (cl, cr), s, a, hovered)?,
                     Page::Weather => self.draw_weather(&text, &width, &wx_icon, &draw_input, &hover_disc, &btns, v, lv, current, &weather_line, &weather_empty, &moon_line, &hour_lines, &figure_icons, (cl, cr), s, a, hovered)?,
                     Page::Calendar => self.draw_calendar(&text, &width, &hover_disc, &btns, &fonts, &v.cal, (cl, cr), s, a, hovered)?,
                     Page::Focus => self.draw_focus(&text, &micon, &wx_icon, &focus_icons, &btns, v.focus, v.health.minute_of_day, (cl, cr), s, a, hovered)?,

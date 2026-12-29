@@ -187,6 +187,7 @@ struct App {
     hud_size: notch::HudSize,
     nav_always: bool,
     stay_over: Vec<String>,
+    open_apps: bool,
     listed_apps: Vec<settings_win::AppItem>,
     live: bool,
     work: OpenWork,
@@ -241,6 +242,7 @@ struct App {
     activity: activity::Watch,
     reminder: Option<BubbleKind>,
     task_bubble: Option<(Option<f32>, &'static str)>,
+    task_target: Option<activity::ActivityTarget>,
     focus: Focus,
     prev_foreground: HWND,
     high_surrogate: Option<u16>,
@@ -279,6 +281,7 @@ impl App {
     fn apply_look(&mut self) {
         for w in &mut self.windows {
             self.look.apply(&mut w.renderer);
+            w.renderer.open_apps = self.open_apps;
         }
     }
 
@@ -341,6 +344,7 @@ impl App {
     fn open_window(&self, on: &monitor::Monitor, alerting: bool) -> windows::core::Result<NotchWin> {
         let mut w = NotchWin::open(on, &self.look, self.minimal, self.hud_size)?;
         w.notch.set_live(self.live);
+        w.renderer.open_apps = self.open_apps;
         w.renderer.localsend = self.localsend.snapshot();
         show_usage(&mut w, &self.usage.snapshot());
         if let Some(t) = self.banner.as_ref().filter(|_| alerting) {
@@ -556,7 +560,12 @@ impl App {
                 self.reminder = None;
                 Page::Health
             }
-            BubbleKind::Task(..) => return true,
+            BubbleKind::Task(..) => {
+                if let Some(target) = self.task_target.as_ref().filter(|_| self.open_apps) {
+                    self.open_activity(target);
+                }
+                return true;
+            }
             BubbleKind::LocalSend(_) => Page::LocalSend,
         };
         if render::page_shown(page) {
@@ -581,7 +590,7 @@ impl App {
     }
 
     fn settings(&self) -> system::Settings {
-        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone(), stay_over: self.stay_over.clone() }
+        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, open_apps: self.open_apps, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone(), stay_over: self.stay_over.clone() }
     }
 
     fn refresh_robot(&mut self) {
@@ -1069,7 +1078,53 @@ impl App {
     }
 
     fn banner_target(&self, at: usize) -> Option<&str> {
-        self.banner.as_ref().filter(|_| self.windows[at].in_alert()).and_then(|b| b.image.as_deref().or(b.open.as_deref()))
+        self.banner.as_ref().filter(|_| self.windows[at].in_alert()).and_then(|b| b.link(self.open_apps))
+    }
+
+    fn open_banner_target(&self, at: usize) {
+        let (Some(banner), Some(target)) = (self.banner.as_ref(), self.banner_target(at)) else { return };
+        if let Some(pid) = banner.pid() {
+            screen::focus_pid(pid, &self.own_windows());
+        } else if banner.image.is_none() && banner.open.is_none() {
+            self.open_source(target);
+        } else {
+            open_target(target);
+        }
+    }
+
+    fn open_source(&self, source_id: &str) {
+        let own = self.own_windows();
+        match screen::launch_plan(source_id) {
+            Some(screen::LaunchPlan::ITunes) => {
+                if !screen::focus_exe("itunes.exe", &own) {
+                    open_target("itunes.exe");
+                }
+            }
+            Some(screen::LaunchPlan::FocusOrShell { exes, shell }) => {
+                if !exes.iter().any(|exe| screen::focus_exe(exe, &own)) {
+                    if let Some(shell) = shell {
+                        open_target(&shell);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn open_activity(&self, target: &activity::ActivityTarget) {
+        match target {
+            activity::ActivityTarget::Window(raw) => {
+                screen::focus_window(HWND(*raw as _));
+            }
+            activity::ActivityTarget::Pid(pid) => {
+                screen::focus_pid(*pid, &self.own_windows());
+            }
+            activity::ActivityTarget::Path(path) => {
+                if let Some(link) = path_link(path) {
+                    open_target(&link);
+                }
+            }
+        }
     }
 
     fn show_banner(&mut self, t: Toast, ms: u32) -> bool {
@@ -1111,12 +1166,17 @@ impl App {
     }
 
     fn activity_banner(&mut self, current: Option<activity::LiveActivity>) {
+        self.task_target = current.as_ref().and_then(|a| a.target.clone());
         let next = current.map(|a| (a.progress, activity_icon(a.kind)));
         let changed = next != self.task_bubble;
         self.task_bubble = next;
         if self.task_bubble.is_none() {
             if let Some(a) = self.activity.take_finished() {
-                self.show_activity(activity_toast(&a), ALERT_MS);
+                let mut toast = activity_toast(&a);
+                if self.open_apps && toast.open.is_none() {
+                    toast.open = activity_link(&a);
+                }
+                self.show_activity(toast, ALERT_MS);
             }
         }
         if changed {
@@ -1325,7 +1385,7 @@ impl App {
 
     fn hit(&self, at: usize, x: f32, y: f32) -> Option<Button> {
         let w = &self.windows[at];
-        render::hit_button(w.win.2 as f32 / 2.0, w.scale, x, y, self.track.as_ref(), w.page, self.rows(at), self.scroll(at), w.settings_open, w.lyrics_wide(), w.renderer.nav_open)
+        render::hit_button(w.win.2 as f32 / 2.0, w.scale, x, y, self.track.as_ref(), w.page, self.rows(at), self.scroll(at), w.settings_open, w.lyrics_wide(), w.renderer.nav_open, self.open_apps)
     }
 
     fn update_seek(&mut self, at: usize, x: f32) {
@@ -1357,6 +1417,16 @@ impl App {
                 (self.windows[at].renderer.usage_tab, self.windows[at].usage_tab_chosen) = (i, true);
                 self.kick(at);
             }
+            Button::UsageRefresh => self.usage.refresh(),
+            Button::OpenMusic if self.open_apps => {
+                if let Some(track) = &self.track {
+                    self.open_source(&track.source_id);
+                }
+            }
+            Button::OpenWeather if self.open_apps => open_target("bingweather:"),
+            Button::OpenCalendar if self.open_apps => open_target("outlookcal:"),
+            Button::OpenClock if self.open_apps => open_target("ms-clock:"),
+            Button::OpenMusic | Button::OpenWeather | Button::OpenCalendar | Button::OpenClock => {}
             Button::Dots => self.set_nav(at, true),
             Button::GoPage(target) => {
                 self.leave_editing(&[self.windows[at].hwnd]);
@@ -1431,8 +1501,12 @@ impl App {
             Button::CalMode(on) if self.windows[at].cal_zone.is_some() => self.windows[at].cal_lunar = on,
             Button::CalMode(_) => {}
             Button::NoteOpen(i) => {
-                if let Some(target) = self.notes.get(i).and_then(|n| n.open.as_deref()) {
-                    open_target(target);
+                if let Some(note) = self.notes.get(i) {
+                    match &note.open {
+                        Some(target) => open_target(target),
+                        None if self.open_apps => self.open_source(&note.id),
+                        None => {}
+                    }
                 }
             }
             Button::NotesClear => {
@@ -1900,6 +1974,12 @@ impl App {
                 system::save_settings(self.settings());
                 self.kick_all();
             }
+            Action::OpenApps => {
+                self.open_apps = !self.open_apps;
+                self.apply_look();
+                system::save_settings(self.settings());
+                self.kick_all();
+            }
             Action::Glass => {
                 self.rest_anew();
                 self.change_look(|look| look.glass = !look.glass);
@@ -1999,9 +2079,10 @@ impl App {
             approve: self.approve.is_enabled(),
             volume_keys: status::taking_volume_keys(),
             activity: self.activity.enabled,
+            open_apps: self.open_apps,
             autostart: system::autostart_enabled(),
             lang: i18n::lang(),
-            hooks: hooks::Env::real().map_or([false; 3], |env| hooks::ALL.map(|h| hooks::is_on(&env, h))),
+            hooks: hooks::Env::real().map_or([false; 4], |env| hooks::ALL.map(|h| hooks::is_on(&env, h))),
             hook_error: self.hook_error.clone(),
             monitor: self.monitor_choice.clone(),
             monitors: self.monitors.iter().map(|m| settings_win::MonitorItem { id: m.id.clone(), label: m.label(), note: Some(format!("{}%", m.scale_percent())) }).collect(),
@@ -2581,7 +2662,7 @@ impl App {
                         self.windows.iter_mut().for_each(NotchWin::end_banner_swap);
                         self.end_alerts();
                     }
-                    Some(target) => open_target(target),
+                    Some(_) => self.open_banner_target(at),
                     None => {
                         if !self.bubble_click(at, x, y) {
                             self.click(at, x, y);
@@ -2736,6 +2817,22 @@ fn activity_toast(a: &activity::LiveActivity) -> Toast {
         _ => format!("{} {}", tr("Đã kết thúc:", "Ended:"), a.title),
     };
     status_toast(app, title, &a.detail, None, icon)
+}
+
+fn path_link(path: &std::path::Path) -> Option<String> {
+    if path.is_file() {
+        return Some(format!("select:{}", path.display()));
+    }
+    let folder = if path.is_dir() { Some(path) } else { path.parent().filter(|dir| dir.is_dir()) };
+    folder.map(|dir| dir.display().to_string())
+}
+
+fn activity_link(a: &activity::LiveActivity) -> Option<String> {
+    match a.target.as_ref()? {
+        activity::ActivityTarget::Pid(pid) => Some(format!("{}{pid}", notify::PID_LINK)),
+        activity::ActivityTarget::Path(path) => path_link(path),
+        activity::ActivityTarget::Window(_) => None,
+    }
 }
 
 fn focus_toast(done: focus::Done) -> Toast {
@@ -3397,6 +3494,7 @@ fn run() -> windows::core::Result<()> {
             hud_size: settings.hud_size,
             nav_always: settings.nav_always,
             stay_over: settings.stay_over.clone(),
+            open_apps: settings.open_apps,
             listed_apps: Vec::new(),
             live: false,
             work: OpenWork::default(),
@@ -3459,6 +3557,7 @@ fn run() -> windows::core::Result<()> {
             activity: activity::Watch::new(settings.activity),
             reminder: None,
             task_bubble: None,
+            task_target: None,
             focus: Focus::default(),
             prev_foreground: HWND::default(),
             high_surrogate: None,
@@ -3559,7 +3658,7 @@ mod tests {
     }
     #[test]
     fn a_build_ends_with_a_check_or_a_cross_and_others_running_are_counted() {
-        let mut a = activity::LiveActivity { kind: activity::ActivityKind::Build, title: "Cargo".into(), detail: "1m 15s".into(), progress: None, result: Some(true), file: None, more: 0 };
+        let mut a = activity::LiveActivity { kind: activity::ActivityKind::Build, title: "Cargo".into(), detail: "1m 15s".into(), progress: None, result: Some(true), file: None, more: 0, target: None };
         assert_eq!(activity_toast(&a).icon, Some(render::ICON_DONE));
         a.result = Some(false);
         let failed = activity_toast(&a);
@@ -3969,13 +4068,41 @@ mod tests {
 
     #[test]
     fn a_finished_download_opens_its_folder_with_the_file_selected_on_click() {
-        let a = activity::LiveActivity { kind: activity::ActivityKind::Download, title: "model.gguf".into(), detail: "1 MB".into(), progress: None, result: Some(true), file: Some(r"E:\Download\model.gguf".into()), more: 0 };
+        let a = activity::LiveActivity { kind: activity::ActivityKind::Download, title: "model.gguf".into(), detail: "1 MB".into(), progress: None, result: Some(true), file: Some(r"E:\Download\model.gguf".into()), more: 0, target: None };
         assert_eq!(activity_toast(&a).open.as_deref(), Some(r"select:E:\Download\model.gguf"));
     }
 
     #[test]
+    fn a_banner_opens_its_app_or_its_terminal_only_when_that_is_turned_on() {
+        let build = activity::LiveActivity { kind: activity::ActivityKind::Build, title: "Cargo".into(), detail: "7s".into(), progress: None, result: Some(true), file: None, more: 0, target: Some(activity::ActivityTarget::Pid(42)) };
+        assert_eq!(activity_toast(&build).open, None, "without the switch the banner stays as it was");
+        let done = Toast { open: activity_link(&build), ..activity_toast(&build) };
+        assert_eq!((done.pid(), done.link(true), done.link(false)), (Some(42), Some("pid:42"), None));
+        let mail = Toast { icon: None, app_id: Some("Mail!App".into()), ..status_toast("Mail", "Hi".into(), "", None, render::ICON_BELL) };
+        assert_eq!((mail.link(true), mail.link(false)), (Some("Mail!App"), None));
+        let link = Toast { open: Some("pid:42".into()), ..mail.clone() };
+        assert_eq!((link.pid(), link.link(false)), (None, Some("pid:42")), "a notification cannot name a process");
+        let shot = Toast { image: Some("a.png".into()), open: Some("x:y".into()), ..mail };
+        assert_eq!((shot.link(true), shot.link(false)), (Some("a.png"), Some("a.png")));
+        assert_eq!(status_toast("USB", "Mouse".into(), "", None, render::ICON_USB).link(true), None);
+    }
+
+    #[test]
+    fn a_download_leads_to_its_file_or_else_to_its_folder() {
+        let dir = std::env::temp_dir().join(format!("puw-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("movie.mkv.crdownload");
+        std::fs::write(&part, b"1").unwrap();
+        assert_eq!(path_link(&part), Some(format!("select:{}", part.display())));
+        let folder = Some(dir.display().to_string());
+        assert_eq!((path_link(&dir.join("gone.part")), path_link(&dir)), (folder.clone(), folder));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(path_link(&part), None);
+    }
+
+    #[test]
     fn a_download_banner_names_the_file_and_ends_with_a_tick() {
-        let mut a = activity::LiveActivity { kind: activity::ActivityKind::Download, title: String::new(), detail: "196.6 MB".into(), progress: None, result: None, file: None, more: 0 };
+        let mut a = activity::LiveActivity { kind: activity::ActivityKind::Download, title: String::new(), detail: "196.6 MB".into(), progress: None, result: None, file: None, more: 0, target: None };
         assert_eq!(activity_toast(&a).title, tr("Đã dừng tải xuống", "Download stopped"));
         a.title = "model.gguf".into();
         assert_eq!(activity_toast(&a).title, format!("{}: model.gguf", tr("Đã dừng tải xuống", "Download stopped")));

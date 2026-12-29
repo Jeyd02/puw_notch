@@ -25,6 +25,10 @@ impl Renderer {
             let total = CAL_LEFT_H + if c.zone.is_some() { CAL_SWITCH_H } else { 0.0 };
             let top = CAL_TOP + (CAL_BLOCK_H - total) / 2.0;
             let col_box = |y0: f32, y1: f32| rect(cl, (top + y0) * s, cl + CAL_LEFT_W * s, (top + y1) * s);
+            if hovered == Some(Button::OpenCalendar) {
+                let block = if c.zone.is_some() { col_box(0.0, 98.0) } else { col_box(0.0, 80.0) };
+                rt.FillRoundedRectangle(&rounded(block, 12.0 * s), &self.brush(grey(1.0, 0.06 * a))?);
+            }
             text(&big.to_string(), F_DAY, col_box(0.0, 52.0), center, grey(1.0, a))?;
             text(cal::weekday_long(cal::weekday(c.year, c.month, sel)), F_TITLE, col_box(58.0, 76.0), center, grey(1.0, a))?;
             if let Some(z) = c.zone {

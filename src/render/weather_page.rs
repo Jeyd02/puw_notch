@@ -62,6 +62,9 @@ impl Renderer {
                         rt.FillRoundedRectangle(&rounded(chip, UNIT_H / 2.0 * s), &self.brush(grey(if on { 0.22 } else if hot { 0.16 } else { 0.1 }, a))?);
                         text("\u{E706}", F_SMALL_ICON, chip, center, grey(if on { 1.0 } else if hot { 0.85 } else { 0.6 }, a))?;
                     }
+                    if let Some(b) = rect_of(Button::OpenWeather).filter(|_| hovered == Some(Button::OpenWeather)) {
+                        rt.FillRoundedRectangle(&rounded(rect(b.left - 6.0 * s, b.top, b.right, b.bottom), 12.0 * s), &self.brush(grey(1.0, 0.06 * a))?);
+                    }
                     wx_icon(ic, geoms, cl, ICON_Y * s, WX_ICON * s, Some(weather::tints(n.sky, n.day)), a * fade, if current { v.page_age } else { 9.0 })?;
                     let temp = format!("{}°", v.unit.number(n.temp));
                     let (tx, ty) = (cl + TEMP_X * s, (ICON_Y + 22.0) * s);

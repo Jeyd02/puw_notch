@@ -25,6 +25,12 @@ impl Renderer {
         unsafe {
             let top = COVER_TOP * s;
             let cr = l + (notch::target(Mode::Expanded, false)[0] - SIDE) * s;
+            if hovered == Some(Button::OpenMusic) && v.music.is_some() {
+                let glow = self.brush(grey(1.0, 0.06 * a))?;
+                let [_, [x, y, w, h]] = open_music_boxes();
+                rt.FillRoundedRectangle(&rounded(rect(cl - 4.0 * s, top - 4.0 * s, cl + (COVER + 4.0) * s, top + (COVER + 4.0) * s), 18.0 * s), &glow);
+                rt.FillRoundedRectangle(&rounded(rect(l + x * s, y * s, l + (x + w + 6.0) * s, (y + h) * s), 10.0 * s), &glow);
+            }
             draw_cover(rect(cl, top, cl + COVER * s, top + COVER * s), 14.0 * s, a)?;
             let tl = cl + (COVER + COVER_GAP) * s;
             match v.music {

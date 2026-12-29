@@ -5,6 +5,7 @@ const CARDS_TOP: f32 = 64.0;
 const CARDS_H: f32 = 92.0;
 const GAP: f32 = 6.0;
 const PAD: f32 = 14.0;
+const ICON_REFRESH: &str = "\u{E72C}";
 const CARD_MAX_W: f32 = 200.0;
 const RED: (f32, f32, f32) = (1.0, 0.35, 0.35);
 
@@ -44,6 +45,24 @@ fn groups(bars: &[Bar]) -> Vec<(String, Vec<&Bar>)> {
 
 impl Renderer {
     pub(super) fn draw_usage(
+        &self,
+        text: &dyn Fn(&str, usize, D2D_RECT_F, DWRITE_TEXT_ALIGNMENT, D2D1_COLOR_F) -> Result<()>,
+        width: &dyn Fn(&str, usize) -> f32,
+        hover_disc: &dyn Fn(Button) -> Result<()>,
+        tabs: &[(Button, D2D_RECT_F)],
+        (cl, cr): (f32, f32),
+        s: f32,
+        a: f32,
+        hovered: Option<Button>,
+    ) -> Result<()> {
+        self.draw_limits(text, width, tabs, (cl, cr), s, a, hovered)?;
+        let Some((_, b)) = tabs.iter().find(|(x, _)| *x == Button::UsageRefresh) else { return Ok(()) };
+        hover_disc(Button::UsageRefresh)?;
+        let ink = grey(if hovered == Some(Button::UsageRefresh) { 1.0 } else { 0.55 }, a);
+        text(ICON_REFRESH, F_SMALL_ICON, *b, DWRITE_TEXT_ALIGNMENT_CENTER, ink)
+    }
+
+    fn draw_limits(
         &self,
         text: &dyn Fn(&str, usize, D2D_RECT_F, DWRITE_TEXT_ALIGNMENT, D2D1_COLOR_F) -> Result<()>,
         width: &dyn Fn(&str, usize) -> f32,

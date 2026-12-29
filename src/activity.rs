@@ -32,6 +32,13 @@ pub enum ActivityKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ActivityTarget {
+    Window(isize),
+    Pid(u32),
+    Path(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiveActivity {
     pub kind: ActivityKind,
     pub title: String,
@@ -40,6 +47,7 @@ pub struct LiveActivity {
     pub result: Option<bool>,
     pub file: Option<PathBuf>,
     pub more: usize,
+    pub target: Option<ActivityTarget>,
 }
 
 pub struct Watch {
@@ -308,6 +316,7 @@ impl Monitor {
                 ActivityKind::Download => if let Some(file) = self.download_done.take() {
                     a.title = file.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
                     a.detail = std::fs::metadata(&file).map_or(a.detail, |m| download_detail(m.len(), 0.0));
+                    a.target = Some(ActivityTarget::Path(file.clone()));
                     (a.result, a.file) = (Some(true), Some(file));
                 },
                 ActivityKind::Build => a.result = self.build_exit.take().map(|code| code == 0),
@@ -365,7 +374,8 @@ impl Monitor {
         for hwnd in windows {
             let id = hwnd.0 as isize;
             let title = window_title(hwnd);
-            let mut activity = parse_explorer_title(&title);
+            let aim = |found: Option<LiveActivity>| found.map(|a| LiveActivity { target: Some(ActivityTarget::Window(id)), ..a });
+            let mut activity = aim(parse_explorer_title(&title));
             if activity.as_ref().is_some_and(names_operation) {
                 return activity;
             }
@@ -381,7 +391,7 @@ impl Monitor {
             }
             self.explorer_ui_at = Some(now);
             let labels = self.dialog_labels(hwnd);
-            let read = parse_explorer_labels(&title, &labels);
+            let read = aim(parse_explorer_labels(&title, &labels));
             self.explorer_op = read.as_ref().filter(|a| names_operation(a)).map(|a| (id, a.clone()));
             if read.is_some() {
                 return read;
@@ -453,11 +463,12 @@ impl Monitor {
         self.download_size = size;
         self.download_at = Some(now);
         let title = self.download_name.clone().unwrap_or_default();
-        Some(LiveActivity { kind: ActivityKind::Download, title, detail: download_detail(size, self.download_speed), progress: None, result: None, file: None, more: 0 })
+        Some(LiveActivity { kind: ActivityKind::Download, title, detail: download_detail(size, self.download_speed), progress: None, result: None, file: None, more: 0, target: self.download_file.clone().map(ActivityTarget::Path) })
     }
 
     fn poll_build(&mut self, now: Instant) -> Option<LiveActivity> {
-        let builds = pick_builds(&process_list());
+        let procs = process_list();
+        let builds = pick_builds(&procs);
         let shown = builds.iter().find(|(p, _)| Some(*p) == self.build_pid).or(builds.first()).cloned();
         let Some((pid, exe)) = shown else {
             self.build_exit = self.build_proc.take().and_then(|p| p.exit_code());
@@ -473,7 +484,7 @@ impl Monitor {
             self.build_since = Some(now);
         }
         let secs = self.build_since.map_or(0, |t| now.duration_since(t).as_secs());
-        Some(LiveActivity { kind: ActivityKind::Build, title: build_name(&exe).to_string(), detail: elapsed_text(secs), progress: None, result: None, file: None, more: builds.len() - 1 })
+        Some(LiveActivity { kind: ActivityKind::Build, title: build_name(&exe).to_string(), detail: elapsed_text(secs), progress: None, result: None, file: None, more: builds.len() - 1, target: terminal_of(&procs, pid).map(ActivityTarget::Pid) })
     }
 }
 
@@ -624,7 +635,7 @@ pub fn parse_explorer_title(title: &str) -> Option<LiveActivity> {
         title: operation.map_or(tr("Đang xử lý tệp", "Working on files"), |(_, label, _)| label).to_string(),
         detail: percent.map_or_else(|| tr("Đang xử lý…", "In progress…").to_string(), |p| format!("{p}%")),
         progress: percent.map(|p| p as f32 / 100.0),
-        result: None, file: None, more: 0,
+        result: None, file: None, more: 0, target: None,
     })
 }
 
@@ -736,6 +747,9 @@ fn chromium_download_dir(preferences: &str) -> Option<PathBuf> {
 const BUILD_TOOLS: &[&str] = &["cargo.exe", "msbuild.exe", "dotnet.exe", "make.exe", "cmake.exe", "ninja.exe", "go.exe"];
 const TERMINALS: &[&str] = &["cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "wsl.exe", "rtk.exe"];
 
+const TERMINAL_WINDOWS: &[&str] = &["windowsterminal.exe", "windowsterminalpreview.exe", "wezterm-gui.exe", "alacritty.exe", "conemu64.exe", "conemu.exe", "mintty.exe", "hyper.exe", "tabby.exe", "code.exe", "cursor.exe", "zed.exe"];
+const ANCESTORS_MAX: usize = 32;
+
 fn listed(list: &[&str], exe: &str) -> bool {
     list.iter().any(|t| exe.eq_ignore_ascii_case(t))
 }
@@ -760,6 +774,21 @@ pub fn pick_builds(procs: &[(u32, u32, String)]) -> Vec<(u32, String)> {
         .collect()
 }
 
+pub fn terminal_of(procs: &[(u32, u32, String)], build: u32) -> Option<u32> {
+    let parent_of = |pid: u32| procs.iter().find(|(p, ..)| *p == pid).map(|(_, parent, _)| *parent).filter(|parent| *parent != pid);
+    let (mut shell, mut window) = (None, None);
+    for pid in std::iter::successors(parent_of(build), |pid| parent_of(*pid)).take(ANCESTORS_MAX) {
+        let Some((_, _, exe)) = procs.iter().find(|(p, ..)| *p == pid) else { break };
+        match window {
+            Some((_, app)) if app != exe => break,
+            _ if listed(TERMINAL_WINDOWS, exe) => window = Some((pid, exe)),
+            _ if listed(TERMINALS, exe) => shell = Some(pid),
+            _ => {}
+        }
+    }
+    window.map(|(pid, _)| pid).or(shell)
+}
+
 fn process_list() -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
     unsafe {
@@ -769,9 +798,8 @@ fn process_list() -> Vec<(u32, u32, String)> {
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = &entry.szExeFile[..len];
-            if [BUILD_TOOLS, TERMINALS].iter().any(|list| list.iter().any(|t| same_name(name, t))) {
-                out.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(name)));
-            }
+            let named = [BUILD_TOOLS, TERMINALS, TERMINAL_WINDOWS].iter().any(|list| list.iter().any(|t| same_name(name, t)));
+            out.push((entry.th32ProcessID, entry.th32ParentProcessID, if named { String::from_utf16_lossy(name) } else { String::new() }));
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
@@ -811,7 +839,7 @@ mod tests {
         let mut monitor = Monitor::new(false);
         monitor.last = vec![LiveActivity {
             kind: ActivityKind::Download, title: "file.zip".into(),
-            detail: "5 MB".into(), progress: None, result: None, file: None, more: 0,
+            detail: "5 MB".into(), progress: None, result: None, file: None, more: 0, target: None,
         }];
         assert!(monitor.poll(Instant::now(), true).is_none());
         assert!(monitor.take_finished().is_none());
@@ -865,7 +893,7 @@ mod tests {
     fn reader_keeps_progress_between_samples_and_forgets_it_when_disabled() {
         let (updates, receiver) = channel();
         let now = Instant::now();
-        let activity = LiveActivity { kind: ActivityKind::Download, title: "movie.zip".into(), detail: "5 MB".into(), progress: None, result: None, file: None, more: 0 };
+        let activity = LiveActivity { kind: ActivityKind::Download, title: "movie.zip".into(), detail: "5 MB".into(), progress: None, result: None, file: None, more: 0, target: None };
         let mut watch = Watch { enabled: true, reader: Some(Reader {
             stop: Arc::new(AtomicBool::new(false)), updates: receiver, current: None, finished: None, received_at: now,
         }) };
@@ -888,7 +916,7 @@ mod tests {
     fn a_closed_banner_forgets_the_last_task_so_the_next_one_starts_clean() {
         let (updates, receiver) = channel();
         let now = Instant::now();
-        let deleting = LiveActivity { kind: ActivityKind::Delete, title: "Deleting files".into(), detail: "100%".into(), progress: Some(1.0), result: None, file: None, more: 0 };
+        let deleting = LiveActivity { kind: ActivityKind::Delete, title: "Deleting files".into(), detail: "100%".into(), progress: Some(1.0), result: None, file: None, more: 0, target: None };
         let mut watch = Watch { enabled: true, reader: Some(Reader {
             stop: Arc::new(AtomicBool::new(false)), updates: receiver, current: None, finished: Some(deleting.clone()), received_at: now,
         }) };
@@ -1077,7 +1105,7 @@ mod tests {
 
     #[test]
     fn a_hidden_activity_still_ends_and_counts_toward_the_others() {
-        let act = |kind| LiveActivity { kind, title: "x".into(), detail: String::new(), progress: None, result: None, file: None, more: 0 };
+        let act = |kind| LiveActivity { kind, title: "x".into(), detail: String::new(), progress: None, result: None, file: None, more: 0, target: None };
         let last = vec![act(ActivityKind::Move), act(ActivityKind::Build)];
         let ended = ended_activity(last.clone(), &[act(ActivityKind::Delete)]);
         assert_eq!(ended.map(|a| a.kind), Some(ActivityKind::Build), "the build ended behind the copy; move to delete is no end");
@@ -1281,5 +1309,28 @@ mod tests {
         assert!(pick_builds(&nested).is_empty(), "node is not a build tool");
         let two = [p(1, 0, "pwsh.exe"), p(2, 1, "cargo.exe"), p(5, 0, "cmd.exe"), p(6, 5, "dotnet.exe")];
         assert_eq!(pick_builds(&two).len(), 2, "two builds in two terminals: one banner with +1");
+    }
+    #[test]
+    fn a_build_points_at_the_window_of_the_terminal_it_runs_in() {
+        let p = |pid, parent, exe: &str| (pid, parent, exe.to_string());
+        let console = [p(4, 0, ""), p(1, 4, "powershell.exe"), p(2, 1, "cargo.exe"), p(3, 2, "rustc.exe")];
+        assert_eq!(terminal_of(&console, 2), Some(1), "a shell with a console window of its own");
+        let nested = [p(1, 4, "cmd.exe"), p(2, 1, "pwsh.exe"), p(3, 2, "rtk.exe"), p(5, 3, "cargo.exe")];
+        assert_eq!(terminal_of(&nested, 5), Some(1), "the outermost shell owns the console window");
+        let tabbed = [p(9, 4, "WindowsTerminal.exe"), p(1, 9, "pwsh.exe"), p(6, 1, ""), p(7, 6, "bash.exe"), p(2, 7, "cargo.exe")];
+        assert_eq!(terminal_of(&tabbed, 2), Some(9), "found through a program between the two shells");
+        assert_eq!(pick_builds(&tabbed), vec![(2, "cargo.exe".to_string())]);
+        let editor = [p(7, 4, "Code.exe"), p(8, 7, "Code.exe"), p(1, 8, "pwsh.exe"), p(2, 1, "ninja.exe")];
+        assert_eq!(terminal_of(&editor, 2), Some(7), "the editor's helper process has no window, its first one does");
+        assert_eq!(terminal_of(&[p(4, 0, ""), p(2, 4, "cargo.exe")], 2), None, "no terminal above it");
+        assert_eq!(terminal_of(&[p(1, 2, "cmd.exe"), p(2, 1, "cargo.exe")], 2), Some(1), "a loop of reused ids ends");
+        assert_eq!(terminal_of(&[], 2), None);
+    }
+
+    #[test]
+    fn a_finished_task_keeps_where_it_came_from() {
+        let build = LiveActivity { kind: ActivityKind::Build, title: "Cargo".into(), detail: "7s".into(), progress: None, result: None, file: None, more: 0, target: Some(ActivityTarget::Pid(9)) };
+        assert_eq!(ended_activity(vec![build], &[]).and_then(|a| a.target), Some(ActivityTarget::Pid(9)));
+        assert_eq!(parse_explorer_title("Copying 12% complete").unwrap().target, None, "the window is known only to the reader");
     }
 }

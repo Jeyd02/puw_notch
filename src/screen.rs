@@ -280,6 +280,75 @@ pub fn merge_app_items(running: &[RunningApp], saved: &[String], not_running_not
     items.into_iter().collect()
 }
 
+pub fn focus_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+fn focus_first(own: &[HWND], wanted: impl Fn(HWND) -> bool) -> bool {
+    windows_top_to_bottom().find(|w| is_listed_window(*w, own) && wanted(*w)).is_some_and(focus_window)
+}
+
+fn belongs_to(hwnd: HWND, pid: u32) -> bool {
+    window_pid(hwnd).is_some_and(|host| host == pid || (process_exe(host).as_deref() == Some(UWP_HOST) && hosted_pid(hwnd, host) == Some(pid)))
+}
+
+pub fn focus_pid(pid: u32, own: &[HWND]) -> bool {
+    pid != 0 && focus_first(own, |w| belongs_to(w, pid))
+}
+
+pub fn focus_exe(exe_hint: &str, own: &[HWND]) -> bool {
+    let wanted = exe_candidates(exe_hint);
+    !wanted.is_empty() && focus_first(own, |w| window_exe(w).is_some_and(|exe| wanted.contains(&exe)))
+}
+
+const KNOWN_PLAYERS: [(&str, &str); 6] = [
+    ("chrome", "chrome.exe"),
+    ("msedge", "msedge.exe"),
+    ("firefox", "firefox.exe"),
+    ("308046b0af4a39cb", "firefox.exe"),
+    ("itunes", "itunes.exe"),
+    ("spotify", "spotify.exe"),
+];
+
+pub fn exe_candidates(source_id: &str) -> Vec<String> {
+    let id = source_id.trim();
+    let name = id.rsplit_once('!').map_or(id, |(_, app)| app);
+    if let Some((_, exe)) = KNOWN_PLAYERS.iter().find(|(known, _)| name.eq_ignore_ascii_case(known)) {
+        return vec![exe.to_string()];
+    }
+    normalize_app_key(name).filter(|key| key.len() > 4 && key.ends_with(".exe")).into_iter().collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchPlan {
+    ITunes,
+    FocusOrShell { exes: Vec<String>, shell: Option<String> },
+}
+
+pub fn launch_plan(source_id: &str) -> Option<LaunchPlan> {
+    let id = source_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if [crate::itunes::SOURCE_ID, "iTunes", "iTunes.exe"].iter().any(|name| id.eq_ignore_ascii_case(name)) {
+        return Some(LaunchPlan::ITunes);
+    }
+    let exes = exe_candidates(id);
+    let bare_exe = !id.contains(['!', '\\', '/']) && id.to_ascii_lowercase().ends_with(".exe");
+    let shell = if bare_exe { exes.first().cloned() } else { Some(format!("shell:AppsFolder\\{id}")) };
+    Some(LaunchPlan::FocusOrShell { exes, shell })
+}
+
 fn ask_shell_fullscreen() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE)
 }
@@ -434,7 +503,7 @@ fn reaches_pill(r: RECT, center_x: i32, top: i32, scale: f32, pill_w: f32) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{always_busy, app_allowed, body_half, check, clip_span, covers_monitor, deciding_window, is_empty_title, merge_app_items, monitor_is_fullscreen, normalize_app_key, normalize_app_list, overhangs_monitor, reaches_pill, toggle_app, window_exe, Check, RunningApp, Snapshot, TopWindow, HTCAPTION};
+    use super::{always_busy, app_allowed, body_half, check, clip_span, covers_monitor, deciding_window, exe_candidates, focus_exe, focus_pid, focus_window, is_empty_title, launch_plan, merge_app_items, monitor_is_fullscreen, normalize_app_key, normalize_app_list, overhangs_monitor, reaches_pill, toggle_app, window_exe, Check, LaunchPlan, RunningApp, Snapshot, TopWindow, HTCAPTION};
     use windows::Win32::Foundation::{HWND, RECT};
 
     #[test]
@@ -627,6 +696,55 @@ mod tests {
         assert!(!app_allowed(Some(""), &list), "a blank name never matches a blank entry");
         assert!(!app_allowed(None, &list));
         assert!(!app_allowed(Some("code.exe"), &[]));
+    }
+
+    #[test]
+    fn a_player_is_known_by_the_file_its_media_id_points_at() {
+        for (id, exe) in [
+            ("Spotify.exe", "spotify.exe"),
+            ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "spotify.exe"),
+            ("Chrome", "chrome.exe"),
+            ("chrome.exe", "chrome.exe"),
+            ("MSEdge", "msedge.exe"),
+            ("Firefox", "firefox.exe"),
+            ("308046B0AF4A39CB", "firefox.exe"),
+            ("iTunes", "itunes.exe"),
+            (r"C:\Program Files\foobar2000\Foobar2000.exe", "foobar2000.exe"),
+            (r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe"),
+        ] {
+            assert_eq!(exe_candidates(id), [exe], "{id}");
+        }
+        for id in ["", "  ", ".exe", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", "MSTeams_8wekyb3d8bbwe!App", "Microsoft.Windows.Explorer"] {
+            assert!(exe_candidates(id).is_empty(), "{id:?} names no file for certain");
+        }
+    }
+
+    #[test]
+    fn a_source_is_focused_by_its_file_first_and_started_through_the_shell_otherwise() {
+        let plan = |exes: &[&str], shell: &str| Some(LaunchPlan::FocusOrShell { exes: names(exes), shell: Some(shell.into()) });
+        let spotify = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        assert_eq!(launch_plan(spotify), plan(&["spotify.exe"], &format!(r"shell:AppsFolder\{spotify}")));
+        assert_eq!(launch_plan("Spotify.exe"), plan(&["spotify.exe"], "spotify.exe"));
+        assert_eq!(launch_plan("chrome.exe"), plan(&["chrome.exe"], "chrome.exe"));
+        assert_eq!(launch_plan("Chrome"), plan(&["chrome.exe"], r"shell:AppsFolder\Chrome"));
+        assert_eq!(launch_plan("MSEdge"), plan(&["msedge.exe"], r"shell:AppsFolder\MSEdge"));
+        assert_eq!(launch_plan(" foobar2000.exe "), plan(&["foobar2000.exe"], "foobar2000.exe"));
+        assert_eq!(launch_plan("MSTeams_8wekyb3d8bbwe!MSTeams"), plan(&[], r"shell:AppsFolder\MSTeams_8wekyb3d8bbwe!MSTeams"));
+        assert_eq!(launch_plan(r"C:\Tools\player.exe"), plan(&["player.exe"], r"shell:AppsFolder\C:\Tools\player.exe"), "a path is never run directly");
+        for itunes in ["iTunes", "itunes.exe", crate::itunes::SOURCE_ID] {
+            assert_eq!(launch_plan(itunes), Some(LaunchPlan::ITunes), "{itunes}");
+        }
+        for blank in ["", "  "] {
+            assert_eq!(launch_plan(blank), None);
+        }
+    }
+
+    #[test]
+    fn nothing_is_focused_for_a_window_a_process_or_an_app_that_is_not_there() {
+        assert!(!focus_window(HWND::default()));
+        assert!(!focus_window(HWND(0x7FFF_FFF1 as _)), "a handle of a closed window");
+        assert!(!focus_pid(0, &[]) && !focus_pid(u32::MAX, &[]));
+        assert!(!focus_exe("", &[]) && !focus_exe("puw-notch-no-such-app.exe", &[]));
     }
 
     #[test]

@@ -37,6 +37,10 @@ impl Renderer {
             let (dw, tw) = (width(date, F_CLOCK), width(time, F_CLOCK_BOLD));
             let gap = 9.0 * s;
             let x = cx - (dw + gap + tw) / 2.0;
+            if v.hovered == Some(Button::OpenClock) {
+                let pill = rect(x - 9.0 * s, ht + 1.0 * s, x + dw + gap + tw + 9.0 * s, hb - 1.0 * s);
+                unsafe { self.rt.FillRoundedRectangle(&rounded(pill, (pill.bottom - pill.top) / 2.0), &self.brush(grey(1.0, 0.08 * a))?) };
+            }
             text(date, F_CLOCK, rect(x, ht, x + dw + 2.0 * s, hb), lead, grey(0.75, a))?;
             text(time, F_CLOCK_BOLD, rect(x + dw + gap, ht, x + dw + gap + tw + 2.0 * s, hb), lead, grey(1.0, a))?;
         }

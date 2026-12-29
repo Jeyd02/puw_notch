@@ -288,6 +288,11 @@ pub enum Button {
     LsCancel,
     LsAppStore,
     LsPlayStore,
+    OpenMusic,
+    OpenWeather,
+    OpenCalendar,
+    OpenClock,
+    UsageRefresh,
 }
 
 impl Button {
@@ -300,6 +305,7 @@ impl Button {
             Self::FocusPlay => tr("Bắt đầu / Tạm dừng", "Start / Pause"), Self::FocusReset => tr("Đặt lại đoạn này", "Restart this segment"),
             Self::FocusSkip => tr("Sang đoạn kế", "Next segment"),
             Self::SunToggle => tr("Đường đi của mặt trời", "The sun's path"),
+            Self::OpenMusic => tr("Mở trình phát", "Open player"),
             _ => "",
         }
     }
@@ -312,6 +318,7 @@ impl Button {
             Self::Lyrics => track.is_some_and(|t| !t.lyrics.is_empty()),
             Self::Shuffle => track.is_some_and(|t| t.can_shuffle),
             Self::Repeat => track.is_some_and(|t| t.can_repeat),
+            Self::OpenMusic => track.is_some(),
             _ => true,
         }
     }
@@ -525,6 +532,8 @@ pub fn set_usage_apps(mask: u8) {
     USAGE_APPS.store(mask, Ordering::Relaxed);
 }
 
+const USAGE_REFRESH_Y: f32 = 150.0;
+const OPEN_CLOCK_W: f32 = 136.0;
 const USAGE_TAB_H: f32 = 22.0;
 const USAGE_TAB_GAP: f32 = 4.0;
 const SET_ROW: f32 = 18.0;
@@ -554,6 +563,12 @@ fn buttons_from(left: f32, scale: f32) -> [(Button, D2D_RECT_F); 7] {
     ]
 }
 
+fn open_music_boxes() -> [[f32; 4]; 2] {
+    let title_x = SIDE + COVER + COVER_GAP / 2.0;
+    let top = COVER_TOP - 2.0;
+    [[SIDE, top, COVER, COVER + 4.0], [title_x, top, panel_size(Page::Music)[0] - SIDE - title_x, BAR_Y - 10.0 - top]]
+}
+
 fn setting_rows(card: Card) -> &'static [(Setting, bool)] {
     match card {
         Card::Water => &[(Setting::WaterOn, true), (Setting::Cup, false), (Setting::Goal, false), (Setting::From, false), (Setting::To, false)],
@@ -562,7 +577,7 @@ fn setting_rows(card: Card) -> &'static [(Setting, bool)] {
     }
 }
 
-pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool) -> Vec<(Button, D2D_RECT_F)> {
+pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool, open_apps: bool) -> Vec<(Button, D2D_RECT_F)> {
     let panel_h = panel_size(page)[1];
     let wide = wide && page == Page::Music;
     let w = panel_size(page)[0] + if wide { LYRICS_EXTRA_W } else { 0.0 };
@@ -574,6 +589,15 @@ pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize,
         out.push((Button::PageNext, r(w - ARROW_INSET - ARROW, arrow_y(panel_h), ARROW, ARROW)));
     }
     let (cl, cw) = (SIDE, w - 2.0 * SIDE);
+    if open_apps {
+        out.push((Button::OpenClock, r((w - OPEN_CLOCK_W) / 2.0, 6.0, OPEN_CLOCK_W, 22.0)));
+        match page {
+            Page::Music => out.extend(open_music_boxes().map(|[x, y, bw, bh]| (Button::OpenMusic, r(x, y, bw, bh)))),
+            Page::Weather if rows > 0 => out.push((Button::OpenWeather, r(cl, ICON_Y, HOURS_X - 8.0, 68.0))),
+            Page::Calendar => out.push((Button::OpenCalendar, r(cl, CAL_TOP, CAL_LEFT_W, 96.0))),
+            _ => {}
+        }
+    }
     match page {
         Page::Music => out.extend(buttons(cx, scale, wide)),
         Page::Task if matches!(settings, Some(Card::TaskEdit | Card::TaskDate)) => out.extend(task_page::edit_buttons(&r, cl, cw, rows, scroll, settings == Some(Card::TaskDate))),
@@ -640,6 +664,9 @@ pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize,
             for (place, &i) in shown.iter().enumerate() {
                 out.push((Button::UsageTab(i), r(cl + place as f32 * (chip_w + USAGE_TAB_GAP), CARD_TOP, chip_w, USAGE_TAB_H)));
             }
+            if !shown.is_empty() {
+                out.push((Button::UsageRefresh, r(cl + cw - 22.0, USAGE_REFRESH_Y, 22.0, 20.0)));
+            }
         }
         Page::Focus => {
             let mut x = cl;
@@ -698,8 +725,8 @@ pub fn seek_at(cx: f32, scale: f32, x: f32, duration: u64, wide: bool) -> u64 {
     (((x - r.left) / (r.right - r.left)).clamp(0.0, 1.0) as f64 * duration as f64) as u64
 }
 
-pub fn hit_button(cx: f32, scale: f32, x: f32, y: f32, track: Option<&Track>, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool) -> Option<Button> {
-    page_buttons(cx, scale, page, rows, scroll, settings, wide, nav_open).into_iter().find(|(b, r)| b.enabled(track)
+pub fn hit_button(cx: f32, scale: f32, x: f32, y: f32, track: Option<&Track>, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool, open_apps: bool) -> Option<Button> {
+    page_buttons(cx, scale, page, rows, scroll, settings, wide, nav_open, open_apps).into_iter().find(|(b, r)| b.enabled(track)
         && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(|(b, _)| b)
 }
 
@@ -1140,6 +1167,7 @@ pub struct Renderer {
     pub usage_tab: usize,
     pub close_hot: bool,
     pub nav_open: bool,
+    pub open_apps: bool,
     pub banner_prev: Option<Toast>,
     pub banner_swap: f32,
     pub banner_queued: usize,
@@ -1483,7 +1511,7 @@ impl Renderer {
                 startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND,
                 lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 1.0, dashStyle: D2D1_DASH_STYLE_SOLID, dashOffset: 0.0,
             }, None)?;
-            Ok(Renderer { factory, d3d, ctx, rt, dw, wic, surface: None, liquid: None, liquid_failed: false, liquid_drawn: false, liquid_lp: None, ink_settled: false, last_canvas: (0, 0, 0, 0), w: 0, h: 0, placed: (0, 0, 0, 0), notch_area: (0, 0, 0, 0), shift: 0, region: (0, 0, 0, 0), bubble_at: None, bubble_ink: 1.0, bubble_white: true, body_ink: 1.0, body_white: true, ink_at: Instant::now(), ink_now: std::cell::Cell::new(1.0), moving: false, usage: Default::default(), localsend: Default::default(), usage_tab: 0, close_hot: false, nav_open: false, banner_prev: None, banner_swap: 1.0, banner_queued: 0, style: notch::Style::Ears, glass: true, glass_style: notch::GlassStyle::Raised, theme: notch::Theme::System, glass_tint: glass::DEFAULT_GLASS_TINT, glass_blur: glass::DEFAULT_GLASS_BLUR, system_light: false,
+            Ok(Renderer { factory, d3d, ctx, rt, dw, wic, surface: None, liquid: None, liquid_failed: false, liquid_drawn: false, liquid_lp: None, ink_settled: false, last_canvas: (0, 0, 0, 0), w: 0, h: 0, placed: (0, 0, 0, 0), notch_area: (0, 0, 0, 0), shift: 0, region: (0, 0, 0, 0), bubble_at: None, bubble_ink: 1.0, bubble_white: true, body_ink: 1.0, body_white: true, ink_at: Instant::now(), ink_now: std::cell::Cell::new(1.0), moving: false, usage: Default::default(), localsend: Default::default(), usage_tab: 0, close_hot: false, nav_open: false, open_apps: false, banner_prev: None, banner_swap: 1.0, banner_queued: 0, style: notch::Style::Ears, glass: true, glass_style: notch::GlassStyle::Raised, theme: notch::Theme::System, glass_tint: glass::DEFAULT_GLASS_TINT, glass_blur: glass::DEFAULT_GLASS_BLUR, system_light: false,
                 owner: Owner::Pill,
                 #[cfg(test)] grab: false, #[cfg(test)] grabbed: Vec::new(), #[cfg(test)] inline_halos: false,
                 fonts: None, cover: None, cover_fade: None, cover_shadow: None, aurora_rts: RefCell::new(None), glow: (GLOW_NEUTRAL, 0.0, Instant::now()), bars: 0.0, task_switch: None, slow_frames: false, line_geoms: HashMap::new(), lyric_heights: None, lyric_motion: lyrics::Motion::default(), app_icons: HashMap::new(), img_order: VecDeque::new(), icon_loader: IconLoader::start(), morphs: RefCell::new(HashMap::new()), sun_seen: std::cell::Cell::new(None), halos: RefCell::new(Vec::new()), halo_later: std::cell::Cell::new(false), halo_lit: false, halo_shown: Instant::now(), ring: RefCell::new(None), ring_later: std::cell::Cell::new(false), halo_pass: None, halo_box: (0, 0, 0, 0), round, remade_at: None })
@@ -2964,7 +2992,7 @@ mod tests {
     #[test]
     fn the_focus_page_buttons_do_not_overlap_and_the_whole_strip_is_hittable() {
         let (cx, scale) = (300.0, 1.0);
-        let list = page_buttons(cx, scale, Page::Focus, 0, 0, None, false, false);
+        let list = page_buttons(cx, scale, Page::Focus, 0, 0, None, false, false, false);
         assert_eq!(list.iter().filter(|(b, _)| matches!(b, Button::FocusMode(_) | Button::FocusPlay | Button::FocusReset | Button::FocusSkip | Button::FocusSeg(_))).count(), 3 + 3 + 8);
         let overlap = |a: &D2D_RECT_F, b: &D2D_RECT_F| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
         let ones: Vec<_> = list.iter().filter(|(b, _)| matches!(b, Button::FocusMode(_) | Button::FocusPlay | Button::FocusReset | Button::FocusSkip)).collect();
@@ -2976,7 +3004,7 @@ mod tests {
         let mid = |b: Button| list.iter().find(|(x, _)| *x == b).map(|(_, r)| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0)).unwrap();
         for b in [Button::FocusPlay, Button::FocusReset, Button::FocusSkip, Button::FocusMode(focus::Kind::Long), Button::FocusSeg(0), Button::FocusSeg(7)] {
             let (x, y) = mid(b);
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Focus, 0, 0, None, false, false), Some(b));
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Focus, 0, 0, None, false, false, false), Some(b));
         }
         let segs = focus_segments(392.0);
         assert!(((segs[7].1 - segs[7].0) / (segs[1].1 - segs[1].0) - 3.0).abs() < 0.01);
@@ -3170,19 +3198,19 @@ mod tests {
 
     #[test]
     fn the_sun_chip_sits_beside_the_unit_capsule_and_the_x_without_touching_them() {
-        let list = page_buttons(300.0, 1.0, Page::Weather, 1, 0, None, false, false);
+        let list = page_buttons(300.0, 1.0, Page::Weather, 1, 0, None, false, false, false);
         let rect_of = |b: Button| list.iter().find(|(x, _)| *x == b).map(|(_, r)| *r).unwrap();
         let (sun, c, f, off) = (rect_of(Button::SunToggle), rect_of(Button::Unit(weather::Unit::C)), rect_of(Button::Unit(weather::Unit::F)), rect_of(Button::CityOff));
         assert!(sun.right < c.left && f.right < off.left, "left of the capsule, which is left of the x");
         assert!((sun.top - c.top).abs() < 0.01 && (sun.bottom - c.bottom).abs() < 0.01, "level with the unit chips");
         let (x, y) = ((sun.left + sun.right) / 2.0, (sun.top + sun.bottom) / 2.0);
-        assert_eq!(hit_button(300.0, 1.0, x, y, None, Page::Weather, 1, 0, None, false, false), Some(Button::SunToggle));
-        assert!(page_buttons(300.0, 1.0, Page::Weather, 0, 0, None, false, false).iter().all(|(b, _)| *b != Button::SunToggle), "no chip before there is a city");
+        assert_eq!(hit_button(300.0, 1.0, x, y, None, Page::Weather, 1, 0, None, false, false, false), Some(Button::SunToggle));
+        assert!(page_buttons(300.0, 1.0, Page::Weather, 0, 0, None, false, false, false).iter().all(|(b, _)| *b != Button::SunToggle), "no chip before there is a city");
     }
 
     #[test]
     fn the_city_search_row_exists_only_while_there_is_no_city() {
-        let has_input = |rows| page_buttons(300.0, 1.0, Page::Weather, rows, 0, None, false, false).iter().any(|(b, _)| *b == Button::ListInput);
+        let has_input = |rows| page_buttons(300.0, 1.0, Page::Weather, rows, 0, None, false, false, false).iter().any(|(b, _)| *b == Button::ListInput);
         assert!(has_input(0), "no city yet: the row to type one");
         assert!(!has_input(1), "a city is shown: the row would sit under its name");
     }
@@ -3919,12 +3947,12 @@ mod tests {
             assert_eq!(seek_at(cx, scale, seek.right + 100.0, track.duration_ms, false), 120_000);
             assert_eq!(seek_at(cx, scale, (seek.left + seek.right) / 2.0, track.duration_ms, false), 60_000);
             let (px, py) = mid(play);
-            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::PlayPause));
-            assert_eq!(hit_button(cx, scale, mid(prev).0, mid(prev).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Previous));
-            assert_eq!(hit_button(cx, scale, mid(next).0, mid(next).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Next));
-            assert_eq!(hit_button(cx, scale, mid(seek).0, mid(seek).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Seek));
-            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Lyrics));
-            assert_eq!(hit_button(cx, scale, px, py, None, Page::Music, 0, 0, None, false, false), None);
+            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::PlayPause));
+            assert_eq!(hit_button(cx, scale, mid(prev).0, mid(prev).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Previous));
+            assert_eq!(hit_button(cx, scale, mid(next).0, mid(next).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Next));
+            assert_eq!(hit_button(cx, scale, mid(seek).0, mid(seek).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Seek));
+            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Lyrics));
+            assert_eq!(hit_button(cx, scale, px, py, None, Page::Music, 0, 0, None, false, false, false), None);
             assert!(buttons(cx, scale, false).iter().all(|(_, r)| r.bottom <= dots_y(186.0) * scale));
             let left = cx - 240.0 * scale;
             let cover_right = left + (SIDE + COVER) * scale;
@@ -3932,13 +3960,13 @@ mod tests {
                 assert!(r.left > cover_right && r.right <= left + (480.0 - SIDE) * scale, "{r:?}");
             }
             assert!(shuffle.right <= prev.left && prev.right <= play.left && play.right <= next.left && next.right <= repeat.left && repeat.right <= lyr.left, "buttons must not overlap");
-            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&track), Page::Music, 0, 0, None, false, false), None);
+            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&track), Page::Music, 0, 0, None, false, false, false), None);
             let both = Track { can_shuffle: true, can_repeat: true, ..track.clone() };
-            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&both), Page::Music, 0, 0, None, false, false), Some(Button::Shuffle));
-            assert_eq!(hit_button(cx, scale, mid(repeat).0, mid(repeat).1, Some(&both), Page::Music, 0, 0, None, false, false), Some(Button::Repeat));
+            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&both), Page::Music, 0, 0, None, false, false, false), Some(Button::Shuffle));
+            assert_eq!(hit_button(cx, scale, mid(repeat).0, mid(repeat).1, Some(&both), Page::Music, 0, 0, None, false, false, false), Some(Button::Repeat));
             assert!(seek.bottom <= prev.top.min(play.top).min(lyr.top), "bar above the buttons");
             let bare = Track { lyrics: Arc::new(Vec::new()), ..track.clone() };
-            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&bare), Page::Music, 0, 0, None, false, false), None);
+            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&bare), Page::Music, 0, 0, None, false, false, false), None);
         }
     }
 
@@ -3950,8 +3978,8 @@ mod tests {
         for scale in [1.0, 1.5] {
             let cx = 265.0 * scale;
             let (x, y) = (cx + (-240.0 + SIDE + CLEAR_W / 2.0) * scale, (CLEAR_Y + CLEAR_H / 2.0) * scale);
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 2, 0, None, false, false), Some(Button::NotesClear));
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 0, 0, None, false, false), None, "nothing to clear: no button");
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 2, 0, None, false, false, false), Some(Button::NotesClear));
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 0, 0, None, false, false, false), None, "nothing to clear: no button");
         }
     }
 
@@ -3968,9 +3996,9 @@ mod tests {
             }
             let (_, play) = wide[2];
             let (px, py) = ((play.left + play.right) / 2.0, (play.top + play.bottom) / 2.0);
-            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, true, false), Some(Button::PlayPause));
-            assert_ne!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::PlayPause), "the old place is no longer the button");
-            let has_arrows = |wide| page_buttons(cx, scale, Page::Music, 0, 0, None, wide, false).iter().any(|(b, _)| matches!(b, Button::PagePrev | Button::PageNext));
+            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, true, false, false), Some(Button::PlayPause));
+            assert_ne!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::PlayPause), "the old place is no longer the button");
+            let has_arrows = |wide| page_buttons(cx, scale, Page::Music, 0, 0, None, wide, false, false).iter().any(|(b, _)| matches!(b, Button::PagePrev | Button::PageNext));
             assert!(!has_arrows(true));
             assert!(has_arrows(false));
         }
@@ -4273,7 +4301,7 @@ mod tests {
     fn the_usage_tabs_share_the_content_width_evenly() {
         for mask in [0b111, 0b101, 0b010] {
             set_usage_apps(mask);
-            let tabs: Vec<D2D_RECT_F> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false).into_iter().filter(|(b, _)| matches!(b, Button::UsageTab(_))).map(|(_, r)| r).collect();
+            let tabs: Vec<D2D_RECT_F> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false, false).into_iter().filter(|(b, _)| matches!(b, Button::UsageTab(_))).map(|(_, r)| r).collect();
             set_usage_apps(0b111);
             let (first, last) = (tabs[0], tabs[tabs.len() - 1]);
             assert!((last.right - first.left - (panel_size(Page::Usage)[0] - 2.0 * SIDE)).abs() < 0.01, "row spans the content width");
@@ -4281,11 +4309,73 @@ mod tests {
         }
     }
 
+    fn open_buttons(page: Page, wide: bool, open_apps: bool) -> Vec<(Button, D2D_RECT_F)> {
+        let opens = |b: &Button| matches!(b, Button::OpenMusic | Button::OpenWeather | Button::OpenCalendar | Button::OpenClock);
+        page_buttons(410.0, 1.0, page, 1, 0, None, wide, false, open_apps).into_iter().filter(|(b, _)| opens(b)).collect()
+    }
+
+    #[test]
+    fn nothing_opens_an_app_until_it_is_turned_on() {
+        for page in PAGES {
+            assert!(open_buttons(page, false, false).is_empty(), "{page:?}");
+            let extra = match page {
+                Page::Music => vec![Button::OpenClock, Button::OpenMusic, Button::OpenMusic],
+                Page::Weather => vec![Button::OpenClock, Button::OpenWeather],
+                Page::Calendar => vec![Button::OpenClock, Button::OpenCalendar],
+                _ => vec![Button::OpenClock],
+            };
+            assert_eq!(open_buttons(page, false, true).into_iter().map(|(b, _)| b).collect::<Vec<_>>(), extra, "{page:?}");
+            let others = |on| page_buttons(410.0, 1.0, page, 1, 0, None, false, false, on).into_iter().filter(|(b, _)| !extra.contains(b)).map(|(b, r)| (b, r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>();
+            assert_eq!(others(false), others(true), "{page:?}: every other button stays where it was");
+        }
+        assert!(page_buttons(410.0, 1.0, Page::Weather, 0, 0, None, false, false, true).iter().all(|(b, _)| *b != Button::OpenWeather), "no weather yet: nothing to click");
+    }
+
+    #[test]
+    fn the_places_that_open_an_app_touch_no_other_button() {
+        let track = Track { can_seek: true, duration_ms: 120_000, can_toggle: true, can_previous: true, can_next: true, can_shuffle: true, can_repeat: true, lyrics: Arc::new(vec![(0, "la".into())]), ..Default::default() };
+        let apart = |a: &D2D_RECT_F, b: &D2D_RECT_F| a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+        let cards = [None, Some(Card::Water), Some(Card::Sit), Some(Card::Tasks), Some(Card::TaskEdit), Some(Card::TaskDate)];
+        for page in PAGES {
+            for (wide, nav_open, settings, scale) in cards.into_iter().flat_map(|c| [(false, false, c, 1.0), (true, false, c, 1.0), (false, true, c, 1.5)]) {
+                let (cx, rows) = (410.0 * scale, if page == Page::LocalSend { 0 } else { 4 });
+                let list = page_buttons(cx, scale, page, rows, 0, settings, wide, nav_open, true);
+                let (opens, others): (Vec<_>, Vec<_>) = list.into_iter().partition(|(b, _)| matches!(b, Button::OpenMusic | Button::OpenWeather | Button::OpenCalendar | Button::OpenClock));
+                for (i, (open, r)) in opens.iter().enumerate() {
+                    for (other, o) in others.iter().chain(&opens[i + 1..]) {
+                        assert!(apart(r, o), "{page:?}: {open:?} {r:?} covers {other:?} {o:?}");
+                    }
+                    let hit = |x, y| hit_button(cx, scale, x, y, Some(&track), page, rows, 0, settings, wide, nav_open, true);
+                    for (x, y) in [(r.left + 1.0, r.top + 1.0), ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), (r.right - 1.0, r.bottom - 1.0)] {
+                        assert_eq!(hit(x, y), Some(*open), "{page:?}");
+                    }
+                }
+            }
+        }
+        let cover = open_buttons(Page::Music, false, true)[1].1;
+        let hit = |track| hit_button(410.0, 1.0, cover.left + 5.0, cover.top + 5.0, track, Page::Music, 0, 0, None, false, false, true);
+        assert_eq!((hit(Some(&track)), hit(None)), (Some(Button::OpenMusic), None), "no song: no player to open");
+    }
+
+    #[test]
+    fn the_limits_can_be_read_again_with_a_click_below_the_cards() {
+        let (cx, w) = (410.0, panel_size(Page::Usage)[0]);
+        let list = page_buttons(cx, 1.0, Page::Usage, 0, 0, None, false, false, false);
+        let (_, r) = *list.iter().find(|(b, _)| *b == Button::UsageRefresh).unwrap();
+        assert!((r.right - (cx + w / 2.0 - SIDE)).abs() < 0.01 && r.bottom <= dots_y(186.0) - 3.0, "level with the tabs' right end, inside the page's clip");
+        for (b, o) in list.iter().filter(|(b, _)| *b != Button::UsageRefresh) {
+            assert!(r.right <= o.left || o.right <= r.left || r.bottom <= o.top || o.bottom <= r.top, "{b:?}");
+        }
+        for open_apps in [false, true] {
+            assert_eq!(hit_button(cx, 1.0, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, None, Page::Usage, 0, 0, None, false, false, open_apps), Some(Button::UsageRefresh));
+        }
+    }
+
     #[test]
     fn only_the_apps_found_get_a_tab() {
         let tabs = |mask| {
             set_usage_apps(mask);
-            let found: Vec<Button> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false).into_iter().map(|(b, _)| b).filter(|b| matches!(b, Button::UsageTab(_))).collect();
+            let found: Vec<Button> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false, false).into_iter().map(|(b, _)| b).filter(|b| matches!(b, Button::UsageTab(_))).collect();
             set_usage_apps(0b111);
             found
         };
