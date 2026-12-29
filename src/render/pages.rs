@@ -42,7 +42,7 @@ impl Renderer {
                 };
                 let settings = if current { v.health.settings } else { None };
                 let hovered = if current { v.hovered } else { None };
-                let btns = page_buttons(cx, s, page, rows_of(page), scroll, settings, v.lyrics);
+                let btns = page_buttons(cx, s, page, rows_of(page), scroll, settings, v.lyrics, self.nav_open);
                 let rect_of = |b: Button| btns.iter().find(|(x, _)| *x == b).map(|(_, r)| *r);
                 let hover_disc = |b: Button| -> Result<()> {
                     if let (true, Some(r)) = (hovered == Some(b), rect_of(b)) {

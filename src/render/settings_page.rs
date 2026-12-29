@@ -290,7 +290,7 @@ impl Renderer {
                         disc(track.left + (12.0 + 16.0 * t) * s, (track.top + track.bottom) / 2.0, 10.0 * s, grey(1.0, 1.0))?;
                         first_row = false;
                     }
-                    Item::Pick { label, note, glyph, on, action } => {
+                    Item::Pick { label, note, glyph, on, multi, action } => {
                         if hot(*action) {
                             fill(rect(q.left + 3.0 * s, q.top + 2.0 * s, q.right - 3.0 * s, q.bottom - 2.0 * s), 8.0 * s, grey(1.0, 0.045))?;
                         }
@@ -305,6 +305,7 @@ impl Renderer {
                             text(g, F_ICON, badge, center, grey(0.62, 1.0))?;
                             x += 42.0 * s;
                         }
+                        let mark_radius = if *multi { 5.0 } else { 10.0 } * s;
                         let mark = rect(q.right - 34.0 * s, cy - 10.0 * s, q.right - 14.0 * s, cy + 10.0 * s);
                         match note {
                             Some(n) => {
@@ -314,10 +315,10 @@ impl Renderer {
                             None => text(label, F_BODY, rect(x, q.top, mark.left - 12.0 * s, q.bottom), lead, grey(1.0, 1.0))?,
                         }
                         if *on {
-                            fill(mark, 10.0 * s, green(1.0))?;
+                            fill(mark, mark_radius, green(1.0))?;
                             text(ICON_CHECK_MARK, F_TINY_ICON, mark, center, color(0.02, 0.18, 0.05, 1.0))?;
                         } else {
-                            outline(mark, 10.0 * s, 1.5 * s, grey(1.0, 0.25))?;
+                            outline(mark, mark_radius, 1.5 * s, grey(1.0, 0.25))?;
                         }
                         first_row = false;
                     }
@@ -492,7 +493,7 @@ mod tests {
                 MonitorItem { id: "main".into(), label: format!("AW3225QF · 3840×2160 ({})", crate::i18n::tr("chính", "primary")), note: Some("150%".into()) },
                 MonitorItem { id: "side".into(), label: "XF273U W2 · 2560×1440".into(), note: Some("100%".into()) },
             ];
-            let mut model = Model { minimal: false, robot: true, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, pages: 0x1FF & !Page::Usage.bit(), approve: true, volume_keys: false, activity: false, autostart: true, lang, hooks: [true, false, true], hook_error: Some("Codex: chưa cài trên máy này (không thấy thư mục cấu hình)".into()), monitor: crate::monitor::Choice::Id("side".into()), monitors, monitor_missing: false };
+            let mut model = Model { minimal: false, robot: true, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, pages: 0x1FF & !Page::Usage.bit(), approve: true, volume_keys: false, activity: false, autostart: true, lang, hooks: [true, false, true], hook_error: Some("Codex: chưa cài trên máy này (không thấy thư mục cấu hình)".into()), monitor: crate::monitor::Choice::Selected(vec!["side".into()]), monitors, monitor_missing: false, monitor_fallback: false };
             let mut renderer = Renderer::new().unwrap();
             renderer.grab = true;
             let mut shots: Vec<(Section, f32)> = SECTIONS.into_iter().map(|s| (s, 0.0)).collect();

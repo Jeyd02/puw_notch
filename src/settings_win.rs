@@ -140,6 +140,7 @@ pub enum Action {
     Activity,
     Autostart,
     MonitorPrimary,
+    MonitorAll,
     Monitor(usize),
     LangMenu,
     Lang(Lang),
@@ -183,6 +184,7 @@ pub struct Model {
     pub monitor: monitor::Choice,
     pub monitors: Vec<MonitorItem>,
     pub monitor_missing: bool,
+    pub monitor_fallback: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -200,7 +202,7 @@ pub enum Item {
     Hero { title: &'static str, value: String, note: String, go: Section },
     Stat { title: &'static str, value: String, go: Section },
     Switch { label: &'static str, note: Option<&'static str>, glyph: Option<&'static str>, on: bool, action: Action },
-    Pick { label: String, note: Option<String>, glyph: Option<&'static str>, on: bool, action: Action },
+    Pick { label: String, note: Option<String>, glyph: Option<&'static str>, on: bool, multi: bool, action: Action },
     Choice { label: &'static str, options: Vec<(&'static str, bool, Action)> },
     Menu { label: &'static str, note: &'static str, value: &'static str },
     Slider { kind: SliderKind, label: &'static str, value: u8 },
@@ -382,18 +384,30 @@ fn system(m: &Model) -> Vec<Item> {
             note: Some(tr("Luôn theo màn hình chính của Windows", "Follows the Windows primary display").into()),
             glyph: Some(ICON_DISPLAY),
             on: m.monitor == monitor::Choice::Primary,
+            multi: false,
             action: Action::MonitorPrimary,
+        },
+        Item::Pick {
+            label: tr("Tất cả màn hình", "All displays").into(),
+            note: Some(tr("Hiện trên mọi màn hình đang kết nối", "Show on every connected monitor").into()),
+            glyph: Some(ICON_DISPLAY),
+            on: m.monitor == monitor::Choice::All,
+            multi: false,
+            action: Action::MonitorAll,
         },
     ];
     items.extend(m.monitors.iter().enumerate().map(|(i, mon)| Item::Pick {
         label: mon.label.clone(),
         note: mon.note.clone(),
         glyph: Some(ICON_DISPLAY),
-        on: m.monitor.matches(&mon.id),
+        on: m.monitor.contains(&mon.id),
+        multi: true,
         action: Action::Monitor(i),
     }));
-    if m.monitor_missing {
+    if m.monitor_fallback {
         items.push(Item::Notice { text: tr("Màn hình đã chọn đang ngắt kết nối. Tạm hiện ở màn hình chính cho đến khi kết nối lại.", "Saved monitor is disconnected. Showing on the primary display until it returns.").into(), error: false });
+    } else if m.monitor_missing {
+        items.push(Item::Notice { text: tr("Một màn hình đã chọn đang ngắt kết nối. Sẽ dùng lại khi kết nối lại.", "A saved monitor is disconnected. It will be used again when it returns.").into(), error: false });
     }
     items
 }
@@ -746,7 +760,7 @@ mod tests {
     const SIDE_ID: &str = r"\\?\DISPLAY#ACR0B0E#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
     fn model() -> Model {
-        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, pages: 0x3FF & !Page::Usage.bit(), approve: true, volume_keys: false, activity: false, autostart: true, lang: Lang::Vi, hooks: [false; 3], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false }
+        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, pages: 0x3FF & !Page::Usage.bit(), approve: true, volume_keys: false, activity: false, autostart: true, lang: Lang::Vi, hooks: [false; 3], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false }
     }
 
     fn two_monitors() -> Vec<MonitorItem> {
@@ -756,43 +770,68 @@ mod tests {
         ]
     }
 
-    fn picks(m: &Model) -> Vec<(String, bool, Action)> {
-        section_items(Section::System, m).into_iter().filter_map(|i| match i { Item::Pick { label, on, action, .. } => Some((label, on, action)), _ => None }).collect()
+    fn picks(m: &Model) -> Vec<(String, bool, bool, Action)> {
+        section_items(Section::System, m).into_iter().filter_map(|i| match i { Item::Pick { label, on, multi, action, .. } => Some((label, on, multi, action)), _ => None }).collect()
+    }
+
+    fn ticked(m: &Model) -> Vec<bool> {
+        picks(m).into_iter().map(|p| p.1).collect()
+    }
+
+    fn notices(m: &Model) -> Vec<String> {
+        section_items(Section::System, m).into_iter().filter_map(|i| match i { Item::Notice { text, error: false } => Some(text), _ => None }).collect()
+    }
+
+    fn chosen(ids: &[&str]) -> monitor::Choice {
+        monitor::Choice::Selected(ids.iter().map(|id| id.to_string()).collect())
     }
 
     #[test]
-    fn the_system_page_offers_the_primary_and_every_connected_monitor() {
+    fn the_system_page_offers_the_primary_all_displays_and_every_connected_monitor() {
         let mut m = model();
         assert_eq!(picks(&m), [
-            ("Màn hình chính".to_string(), true, Action::MonitorPrimary),
-            ("AW3225QF · 3840×2160 (chính)".to_string(), false, Action::Monitor(0)),
-            ("XF273U W2 · 2560×1440".to_string(), false, Action::Monitor(1)),
+            ("Màn hình chính".to_string(), true, false, Action::MonitorPrimary),
+            ("Tất cả màn hình".to_string(), false, false, Action::MonitorAll),
+            ("AW3225QF · 3840×2160 (chính)".to_string(), false, true, Action::Monitor(0)),
+            ("XF273U W2 · 2560×1440".to_string(), false, true, Action::Monitor(1)),
         ]);
-        m.monitor = monitor::Choice::Id(SIDE_ID.to_ascii_lowercase());
-        assert_eq!(picks(&m).iter().map(|p| p.1).collect::<Vec<_>>(), [false, false, true]);
-        assert!(!section_items(Section::System, &m).iter().any(|i| matches!(i, Item::Notice { .. })));
+        m.monitor = monitor::Choice::All;
+        assert_eq!(ticked(&m), [false, true, false, false], "all displays is one choice of its own");
+        assert!(notices(&m).is_empty());
     }
 
     #[test]
-    fn a_click_on_a_monitor_row_picks_that_monitor() {
+    fn one_or_several_monitors_can_be_ticked() {
+        let mut m = model();
+        m.monitor = chosen(&[&SIDE_ID.to_ascii_lowercase()]);
+        assert_eq!(ticked(&m), [false, false, false, true]);
+        m.monitor = chosen(&[SIDE_ID, MAIN_ID]);
+        assert_eq!(ticked(&m), [false, false, true, true]);
+        assert!(notices(&m).is_empty());
+    }
+
+    #[test]
+    fn a_click_on_a_display_row_gives_its_choice_below_autostart_and_language() {
         let m = model();
         let placed = place(section_items(Section::System, &m));
+        assert!(matches!(placed[0].item, Item::Switch { action: Action::Autostart, .. }) && matches!(placed[1].item, Item::Menu { .. }));
         let rows: Vec<&Placed> = placed.iter().filter(|p| matches!(p.item, Item::Pick { .. })).collect();
-        assert_eq!(rows.iter().map(|p| p.rect.h).collect::<Vec<_>>(), [ROW_NOTE_H, ROW_NOTE_H, ROW_H]);
-        for (row, action) in rows.iter().zip([Action::MonitorPrimary, Action::Monitor(0), Action::Monitor(1)]) {
+        assert_eq!(rows.iter().map(|p| p.rect.h).collect::<Vec<_>>(), [ROW_NOTE_H, ROW_NOTE_H, ROW_NOTE_H, ROW_H]);
+        for (row, action) in rows.iter().zip([Action::MonitorPrimary, Action::MonitorAll, Action::Monitor(0), Action::Monitor(1)]) {
             assert!(row.item.is_row());
             assert_eq!(hit_at(Section::System, &m, row.rect.x + 20.0, row.rect.y + 10.0, 0.0, false), Some(action));
         }
     }
 
     #[test]
-    fn a_disconnected_saved_monitor_is_told_and_primary_is_not_ticked_for_it() {
+    fn disconnected_saved_monitors_are_told_and_primary_is_not_ticked_for_them() {
         let mut m = model();
-        m.monitor = monitor::Choice::Id("gone".into());
-        m.monitor_missing = true;
-        assert!(picks(&m).iter().all(|p| !p.1), "the choice is still the missing one");
-        let items = section_items(Section::System, &m);
-        assert!(matches!(items.last(), Some(Item::Notice { text, error: false }) if text.contains("ngắt kết nối")));
+        (m.monitor, m.monitor_missing, m.monitor_fallback) = (chosen(&["gone"]), true, true);
+        assert!(!ticked(&m).contains(&true), "the choice is still the missing one");
+        assert!(matches!(&notices(&m)[..], [text] if text.contains("Tạm hiện ở màn hình chính")));
+        (m.monitor, m.monitor_fallback) = (chosen(&["gone", SIDE_ID]), false);
+        assert_eq!(ticked(&m), [false, false, false, true]);
+        assert!(matches!(&notices(&m)[..], [text] if text.contains("Sẽ dùng lại")), "shown on the others meanwhile");
     }
 
     #[test]

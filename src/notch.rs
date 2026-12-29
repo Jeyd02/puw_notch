@@ -72,6 +72,14 @@ pub enum Theme {
 }
 
 impl Theme {
+    pub fn light(self, system_light: bool) -> bool {
+        match self {
+            Theme::System => system_light,
+            Theme::Light => true,
+            Theme::Dark => false,
+        }
+    }
+
     pub fn tag(self) -> &'static str {
         match self {
             Theme::System => "system",

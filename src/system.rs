@@ -316,7 +316,7 @@ fn format_settings(s: &Settings) -> String {
     let gstyle = if s.glass_style == crate::notch::GlassStyle::Raised { String::new() } else { format!("glassstyle={}\n", s.glass_style.tag()) };
     let glass = format!("{}{gstyle}{theme}{tint}{blur}", if s.glass { "" } else { "glass=0\n" });
     let cleared = if s.notes_cleared > 0 { format!("notes_cleared={}\n", s.notes_cleared) } else { String::new() };
-    let monitor = s.monitor.as_setting().map_or(String::new(), |id| format!("monitor={}\n", id.replace(['\r', '\n'], "")));
+    let monitor = s.monitor.as_setting().map_or(String::new(), |ids| format!("monitor={ids}\n"));
     format!("minimal={}\nlang={}\nrobot={}\nvolkeys={}\nstyle={}\napprove={}\npages={}\npages9=1\npages10=1\n{city}{unit}{sun}{act}{glass}{cleared}{monitor}", s.minimal as u8, s.lang.tag(), s.robot as u8, s.volume_keys as u8, s.style.tag(), s.approve as u8, s.pages)
 }
 
@@ -594,6 +594,7 @@ mod tests {
         assert!(Settings::default().robot && !Settings::default().volume_keys);
     }
 
+    const MAIN_MONITOR: &str = r"\\?\DISPLAY#DELA1B2#5&9f8e7d&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
     const SIDE_MONITOR: &str = r"\\?\DISPLAY#ACR0B0E#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
     fn changed_settings() -> Settings {
@@ -615,7 +616,7 @@ mod tests {
             theme: crate::notch::Theme::Dark,
             glass_tint: 80,
             glass_blur: 75,
-            monitor: crate::monitor::Choice::Id(SIDE_MONITOR.into()),
+            monitor: crate::monitor::Choice::Selected(vec![SIDE_MONITOR.into()]),
         }
     }
 
@@ -625,7 +626,14 @@ mod tests {
         for text in ["", "minimal=1\nlang=en\n", "monitor=\n", "monitor=primary\n", "monitor= Primary \n"] {
             assert_eq!(parse_settings(text).monitor, Choice::Primary, "{text:?}");
         }
-        assert_eq!(parse_settings(&format!("robot=1\r\nmonitor={SIDE_MONITOR}\r\nglass=0\r\n")).monitor, Choice::Id(SIDE_MONITOR.into()));
+        assert_eq!(parse_settings(&format!("robot=1\r\nmonitor={SIDE_MONITOR}\r\nglass=0\r\n")).monitor, Choice::Selected(vec![SIDE_MONITOR.into()]), "a file from before several monitors could be picked");
+        assert_eq!(parse_settings("monitor=all\n").monitor, Choice::All);
+        assert_eq!(parse_settings(&format!("monitor={SIDE_MONITOR}|{MAIN_MONITOR}\n")).monitor, Choice::Selected(vec![SIDE_MONITOR.into(), MAIN_MONITOR.into()]));
+    }
+
+    fn every_monitor_choice() -> [crate::monitor::Choice; 4] {
+        use crate::monitor::Choice;
+        [Choice::Primary, Choice::All, Choice::Selected(vec![SIDE_MONITOR.into()]), Choice::Selected(vec![SIDE_MONITOR.into(), MAIN_MONITOR.into()])]
     }
 
     #[test]
@@ -633,9 +641,16 @@ mod tests {
         for s in [Settings::default(), changed_settings()] {
             assert_eq!(parse_settings(&format_settings(&s)), s);
         }
+        for monitor in every_monitor_choice() {
+            let s = Settings { monitor, ..changed_settings() };
+            assert_eq!(parse_settings(&format_settings(&s)), s);
+        }
+        let shown = |monitor| format_settings(&Settings { monitor, ..Settings::default() });
+        assert!(shown(crate::monitor::Choice::All).ends_with("\nmonitor=all\n"));
+        assert!(shown(every_monitor_choice()[3].clone()).ends_with(&format!("\nmonitor={SIDE_MONITOR}|{MAIN_MONITOR}\n")));
         assert!(!format_settings(&Settings::default()).contains("monitor="), "following the primary writes nothing");
         assert!(format_settings(&changed_settings()).ends_with(&format!("monitor={SIDE_MONITOR}\n")));
-        let sneaky = Settings { monitor: crate::monitor::Choice::Id("a\r\nglass=0".into()), ..Settings::default() };
+        let sneaky = Settings { monitor: crate::monitor::Choice::Selected(vec!["a\r\nglass=0".into()]), ..Settings::default() };
         assert!(format_settings(&sneaky).ends_with("monitor=aglass=0\n"), "an id never starts a line of its own");
     }
 
@@ -644,10 +659,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("puw_notch_settings_{}", std::process::id()));
         let path = dir.join("nested").join("settings.txt");
         assert_eq!(load_settings_from(&path), Settings::default(), "no file yet");
-        save_settings_to(&path, &changed_settings());
-        let read = load_settings_from(&path);
+        let written = every_monitor_choice().map(|monitor| Settings { monitor, ..changed_settings() });
+        let read = written.each_ref().map(|s| {
+            save_settings_to(&path, s);
+            load_settings_from(&path)
+        });
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(read, changed_settings());
+        assert_eq!(read, written);
     }
 
     #[test]

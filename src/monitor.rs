@@ -2,10 +2,10 @@ use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
-    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY};
 
 use crate::i18n::tr;
 
@@ -16,36 +16,71 @@ const GENERIC_NAMES: [&str; 2] = ["Generic PnP Monitor", "Generic Non-PnP Monito
 pub enum Choice {
     #[default]
     Primary,
-    Id(String),
+    All,
+    Selected(Vec<String>),
+}
+
+fn distinct_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for id in ids.map(str::trim).filter(|id| !id.is_empty()) {
+        if !holds(&kept, id) {
+            kept.push(id.to_string());
+        }
+    }
+    kept
+}
+
+fn holds(ids: &[String], id: &str) -> bool {
+    ids.iter().any(|saved| saved.eq_ignore_ascii_case(id))
 }
 
 impl Choice {
     pub fn parse(raw: &str) -> Self {
         let raw = raw.trim();
-        if raw.is_empty() || raw.eq_ignore_ascii_case("primary") {
-            Choice::Primary
-        } else {
-            Choice::Id(raw.to_string())
+        if raw.eq_ignore_ascii_case("primary") {
+            return Choice::Primary;
         }
+        if raw.eq_ignore_ascii_case("all") {
+            return Choice::All;
+        }
+        let ids = distinct_ids(raw.split('|'));
+        if ids.is_empty() { Choice::Primary } else { Choice::Selected(ids) }
     }
 
-    pub fn as_setting(&self) -> Option<&str> {
+    pub fn as_setting(&self) -> Option<String> {
         match self {
             Choice::Primary => None,
-            Choice::Id(id) => Some(id.as_str()),
+            Choice::All => Some("all".to_string()),
+            Choice::Selected(ids) => {
+                let bare: Vec<String> = ids.iter().map(|id| id.replace(['\r', '\n', '|'], "")).collect();
+                let clean = distinct_ids(bare.iter().map(String::as_str));
+                (!clean.is_empty()).then(|| clean.join("|"))
+            }
         }
     }
 
-    pub fn matches(&self, id: &str) -> bool {
-        matches!(self, Choice::Id(saved) if saved.eq_ignore_ascii_case(id))
+    pub fn contains(&self, id: &str) -> bool {
+        matches!(self, Choice::Selected(ids) if holds(ids, id))
     }
 
     pub fn same(&self, other: &Self) -> bool {
-        match other {
-            Choice::Primary => *self == Choice::Primary,
-            Choice::Id(id) => self.matches(id),
+        match (self, other) {
+            (Choice::Primary, Choice::Primary) | (Choice::All, Choice::All) => true,
+            (Choice::Selected(a), Choice::Selected(b)) => a.iter().all(|id| holds(b, id)) && b.iter().all(|id| holds(a, id)),
+            _ => false,
         }
     }
+}
+
+pub fn toggled(choice: &Choice, id: &str) -> Choice {
+    let Choice::Selected(ids) = choice else { return Choice::Selected(vec![id.to_string()]) };
+    let mut ids = ids.clone();
+    if !holds(&ids, id) {
+        ids.push(id.to_string());
+    } else if ids.len() > 1 {
+        ids.retain(|saved| !saved.eq_ignore_ascii_case(id));
+    }
+    Choice::Selected(ids)
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -80,9 +115,10 @@ impl Monitor {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Resolved<'a> {
-    pub monitor: &'a Monitor,
+#[derive(Clone, PartialEq, Debug)]
+pub struct ResolvedSet<'a> {
+    pub monitors: Vec<&'a Monitor>,
+    pub missing: usize,
     pub fallback: bool,
 }
 
@@ -90,10 +126,34 @@ fn dpi_scale(dpi: u32) -> f32 {
     if dpi == 0 { 1.0 } else { dpi as f32 / BASE_DPI as f32 }
 }
 
-pub fn resolve<'a>(monitors: &'a [Monitor], choice: &Choice) -> Option<Resolved<'a>> {
-    let primary = monitors.iter().find(|m| m.primary).or(monitors.first())?;
-    let chosen = monitors.iter().find(|m| choice.matches(&m.id));
-    Some(Resolved { monitor: chosen.unwrap_or(primary), fallback: chosen.is_none() && *choice != Choice::Primary })
+pub fn resolve_many<'a>(monitors: &'a [Monitor], choice: &Choice) -> ResolvedSet<'a> {
+    let saved: &[String] = match choice {
+        Choice::Selected(ids) => ids,
+        _ => &[],
+    };
+    let missing = saved.iter().filter(|id| !monitors.iter().any(|m| m.id.eq_ignore_ascii_case(id))).count();
+    let Some(primary) = monitors.iter().find(|m| m.primary).or(monitors.first()) else {
+        return ResolvedSet { monitors: Vec::new(), missing, fallback: false };
+    };
+    let chosen: Vec<&Monitor> = match choice {
+        Choice::Primary => vec![primary],
+        Choice::All => monitors.iter().collect(),
+        Choice::Selected(_) => monitors.iter().filter(|m| choice.contains(&m.id)).collect(),
+    };
+    let fallback = chosen.is_empty();
+    ResolvedSet { monitors: if fallback { vec![primary] } else { chosen }, missing, fallback }
+}
+
+pub fn reuse_plan(open: &[&str], wanted: &[&str]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; open.len()];
+    wanted
+        .iter()
+        .map(|id| {
+            let at = (0..open.len()).find(|&i| !taken[i] && open[i].eq_ignore_ascii_case(id))?;
+            taken[at] = true;
+            Some(at)
+        })
+        .collect()
 }
 
 pub fn window_bounds(rect: RECT, dpi: u32, max_w: f32, max_h: f32) -> (f32, (i32, i32, i32, i32)) {
@@ -355,6 +415,18 @@ pub fn enumerate() -> Vec<Monitor> {
     monitors
 }
 
+pub fn handle_rect(handle: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(handle, &mut info) }.as_bool().then_some(info.rcMonitor)
+}
+
+pub fn under_cursor(monitors: &[Monitor]) -> Option<&Monitor> {
+    let mut at = POINT::default();
+    unsafe { GetCursorPos(&mut at) }.ok()?;
+    let rect = handle_rect(unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) })?;
+    monitors.iter().find(|m| m.rect == rect)
+}
+
 pub fn primary_fallback() -> Monitor {
     let handle = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     read_monitor(handle, &[]).unwrap_or_else(|| Monitor { id: String::new(), device: String::new(), name: String::new(), rect: RECT::default(), dpi: BASE_DPI, primary: true })
@@ -379,24 +451,69 @@ mod tests {
         Monitor { id: LEFT_ID.into(), device: r"\\.\DISPLAY5".into(), name: "XF273U W2".into(), rect: rect(-2560, 313, 0, 1753), dpi: 96, primary: false }
     }
 
-    #[test]
-    fn a_choice_is_primary_unless_it_names_a_monitor() {
-        assert_eq!(Choice::default(), Choice::Primary);
-        for raw in ["", "  ", "primary", " PRIMARY "] {
-            assert_eq!(Choice::parse(raw), Choice::Primary, "{raw:?}");
-        }
-        assert_eq!(Choice::parse(&format!(" {LEFT_ID} ")), Choice::Id(LEFT_ID.into()));
-        assert_eq!((Choice::Primary.as_setting(), Choice::Id(LEFT_ID.into()).as_setting()), (None, Some(LEFT_ID)));
-        assert!(!Choice::Primary.matches(MAIN_ID), "following the primary never ticks one monitor");
+    fn selected(ids: &[&str]) -> Choice {
+        Choice::Selected(ids.iter().map(|id| id.to_string()).collect())
     }
 
     #[test]
-    fn the_same_choice_is_recognised_whatever_the_case_of_its_id() {
-        let main = Choice::Id(MAIN_ID.into());
-        assert!(Choice::Primary.same(&Choice::Primary));
-        assert!(main.same(&main) && main.same(&Choice::Id(MAIN_ID.to_ascii_lowercase())));
-        assert!(!main.same(&Choice::Id(LEFT_ID.into())));
-        assert!(!main.same(&Choice::Primary) && !Choice::Primary.same(&main));
+    fn a_choice_is_primary_unless_it_says_all_or_names_monitors() {
+        assert_eq!(Choice::default(), Choice::Primary);
+        for raw in ["", "  ", "primary", " PRIMARY ", "|", " | | "] {
+            assert_eq!(Choice::parse(raw), Choice::Primary, "{raw:?}");
+        }
+        for raw in ["all", " ALL ", "All"] {
+            assert_eq!(Choice::parse(raw), Choice::All, "{raw:?}");
+        }
+        assert!(!Choice::Primary.contains(MAIN_ID) && !Choice::All.contains(MAIN_ID), "only picked monitors are ticked");
+    }
+
+    #[test]
+    fn one_saved_monitor_reads_and_writes_as_it_did_before_several_could_be_picked() {
+        assert_eq!(Choice::parse(&format!(" {LEFT_ID} ")), selected(&[LEFT_ID]));
+        assert_eq!(selected(&[LEFT_ID]).as_setting().as_deref(), Some(LEFT_ID));
+    }
+
+    #[test]
+    fn several_saved_monitors_keep_their_order_and_lose_blanks_and_repeats() {
+        let raw = format!("{LEFT_ID} || {MAIN_ID}|{}| ", LEFT_ID.to_ascii_lowercase());
+        assert_eq!(Choice::parse(&raw), selected(&[LEFT_ID, MAIN_ID]));
+        assert_eq!(selected(&[LEFT_ID, MAIN_ID]).as_setting(), Some(format!("{LEFT_ID}|{MAIN_ID}")));
+    }
+
+    #[test]
+    fn a_written_choice_stays_on_one_line_and_never_splits_an_id() {
+        assert_eq!((Choice::Primary.as_setting(), Choice::All.as_setting()), (None, Some("all".to_string())));
+        assert_eq!(selected(&["a\r\nglass=0", " b|c ", "BC", "\r\n", ""]).as_setting().as_deref(), Some("aglass=0|bc"));
+        assert_eq!(selected(&["", " | "]).as_setting(), None);
+        for choice in [Choice::Primary, Choice::All, selected(&[MAIN_ID]), selected(&[MAIN_ID, LEFT_ID])] {
+            assert_eq!(Choice::parse(&choice.as_setting().unwrap_or_default()), choice);
+        }
+    }
+
+    #[test]
+    fn the_same_choice_is_recognised_whatever_the_case_and_order_of_its_ids() {
+        let (main, both) = (selected(&[MAIN_ID]), selected(&[MAIN_ID, LEFT_ID]));
+        assert!(Choice::Primary.same(&Choice::Primary) && Choice::All.same(&Choice::All));
+        assert!(main.same(&selected(&[&MAIN_ID.to_ascii_lowercase()])));
+        assert!(both.same(&selected(&[LEFT_ID, &MAIN_ID.to_ascii_uppercase()])));
+        let all = [Choice::Primary, Choice::All, main, selected(&[LEFT_ID]), both];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(a.same(b), i == j, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ticking_monitors_adds_and_removes_them_but_the_last_one_stays() {
+        for start in [Choice::Primary, Choice::All] {
+            assert_eq!(toggled(&start, LEFT_ID), selected(&[LEFT_ID]), "{start:?}");
+        }
+        let both = toggled(&selected(&[LEFT_ID]), MAIN_ID);
+        assert_eq!(both, selected(&[LEFT_ID, MAIN_ID]));
+        let one = toggled(&both, &LEFT_ID.to_ascii_lowercase());
+        assert_eq!(one, selected(&[MAIN_ID]));
+        assert_eq!(toggled(&one, MAIN_ID), one, "at least one monitor is always picked");
     }
 
     #[test]
@@ -405,34 +522,68 @@ mod tests {
         assert_eq!(size_of::<ccd::SdrWhiteLevel>(), 24);
     }
 
-    #[test]
-    fn without_a_choice_the_notch_follows_the_primary_wherever_it_is_listed() {
-        let monitors = [left_monitor(), main_monitor()];
-        assert_eq!(resolve(&monitors, &Choice::Primary), Some(Resolved { monitor: &monitors[1], fallback: false }));
-        let none_primary = [left_monitor()];
-        assert_eq!(resolve(&none_primary, &Choice::Primary), Some(Resolved { monitor: &none_primary[0], fallback: false }), "no primary reported: the first one");
-        assert_eq!(resolve(&[], &Choice::Primary), None);
-        assert_eq!(resolve(&[], &Choice::Id(LEFT_ID.into())), None);
+    fn shown<'a>(set: &ResolvedSet<'a>) -> Vec<&'a str> {
+        set.monitors.iter().map(|m| m.id.as_str()).collect()
     }
 
     #[test]
-    fn a_saved_monitor_is_found_whatever_the_letter_case() {
-        let monitors = [main_monitor(), left_monitor()];
-        for id in [LEFT_ID.to_string(), LEFT_ID.to_ascii_lowercase(), LEFT_ID.to_ascii_uppercase()] {
-            assert_eq!(resolve(&monitors, &Choice::Id(id)), Some(Resolved { monitor: &monitors[1], fallback: false }));
+    fn without_a_choice_the_notch_follows_the_primary_wherever_it_is_listed() {
+        let monitors = [left_monitor(), main_monitor()];
+        assert_eq!(resolve_many(&monitors, &Choice::Primary), ResolvedSet { monitors: vec![&monitors[1]], missing: 0, fallback: false });
+        let none_primary = [left_monitor()];
+        assert_eq!(resolve_many(&none_primary, &Choice::Primary), ResolvedSet { monitors: vec![&none_primary[0]], missing: 0, fallback: false }, "no primary reported: the first one");
+    }
+
+    #[test]
+    fn with_no_monitor_at_all_nothing_is_shown_and_every_saved_one_is_missing() {
+        for (choice, missing) in [(Choice::Primary, 0), (Choice::All, 0), (selected(&[LEFT_ID, MAIN_ID]), 2)] {
+            assert_eq!(resolve_many(&[], &choice), ResolvedSet { monitors: Vec::new(), missing, fallback: false }, "{choice:?}");
         }
     }
 
     #[test]
-    fn an_unplugged_monitor_falls_back_to_the_primary_and_is_used_again_once_it_returns() {
-        let choice = Choice::Id(LEFT_ID.into());
+    fn all_displays_shows_on_every_monitor_also_left_of_the_primary() {
+        let monitors = [main_monitor(), left_monitor()];
+        let set = resolve_many(&monitors, &Choice::All);
+        assert_eq!((shown(&set), set.missing, set.fallback), (vec![MAIN_ID, LEFT_ID], 0, false));
+        assert_eq!(set.monitors[1].rect.left, -2560);
+    }
+
+    #[test]
+    fn picked_monitors_are_found_whatever_the_letter_case_in_the_order_they_are_listed() {
+        let monitors = [main_monitor(), left_monitor()];
+        for id in [LEFT_ID.to_string(), LEFT_ID.to_ascii_lowercase(), LEFT_ID.to_ascii_uppercase()] {
+            assert_eq!(resolve_many(&monitors, &selected(&[&id])), ResolvedSet { monitors: vec![&monitors[1]], missing: 0, fallback: false });
+        }
+        assert_eq!(shown(&resolve_many(&monitors, &selected(&[LEFT_ID, MAIN_ID]))), [MAIN_ID, LEFT_ID]);
+    }
+
+    #[test]
+    fn an_unplugged_monitor_among_several_is_counted_while_the_others_stay() {
         let unplugged = [main_monitor()];
-        assert_eq!(resolve(&unplugged, &choice), Some(Resolved { monitor: &unplugged[0], fallback: true }));
-        assert_eq!(choice, Choice::Id(LEFT_ID.into()), "the choice is kept");
+        let set = resolve_many(&unplugged, &selected(&[LEFT_ID, MAIN_ID]));
+        assert_eq!((shown(&set), set.missing, set.fallback), (vec![MAIN_ID], 1, false));
+    }
+
+    #[test]
+    fn with_every_picked_monitor_unplugged_the_primary_is_used_until_one_returns() {
+        let choice = selected(&[LEFT_ID, "gone"]);
+        let unplugged = [main_monitor()];
+        let set = resolve_many(&unplugged, &choice);
+        assert_eq!((shown(&set), set.missing, set.fallback), (vec![MAIN_ID], 2, true));
         let mut returned = left_monitor();
         returned.device = r"\\.\DISPLAY9".into();
         let monitors = [main_monitor(), returned];
-        assert_eq!(resolve(&monitors, &choice), Some(Resolved { monitor: &monitors[1], fallback: false }), "back under another display number");
+        let set = resolve_many(&monitors, &choice);
+        assert_eq!((shown(&set), set.missing, set.fallback), (vec![LEFT_ID], 1, false), "back under another display number");
+    }
+
+    #[test]
+    fn open_windows_are_kept_for_monitors_that_stay_and_each_is_used_once() {
+        assert_eq!(reuse_plan(&["a", "b"], &["B", "c", "A"]), [Some(1), None, Some(0)]);
+        assert_eq!(reuse_plan(&["a", "b"], &["b"]), [Some(1)], "the window of a is left over");
+        assert_eq!(reuse_plan(&[], &["a"]), [None]);
+        assert_eq!(reuse_plan(&["", ""], &["", "", ""]), [Some(0), Some(1), None], "monitors without an id never share a window");
     }
 
     #[test]

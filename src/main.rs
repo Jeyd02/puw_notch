@@ -17,6 +17,7 @@ mod localsend;
 mod lyrics;
 mod monitor;
 mod notch;
+mod notch_win;
 mod notify;
 mod render;
 mod robot;
@@ -51,7 +52,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use connectivity::{Event, Net, RadioType, WM_CONN};
-use notch::{Mode, Notch, ALERT_MS, DWELL_MS, MAX_H, MAX_W, STATUS_MS};
+use notch::{Mode, ALERT_MS, DWELL_MS, STATUS_MS};
+use notch_win::{Look, NotchWin, Want};
 use music::WM_MUSIC;
 use i18n::{fill, tr};
 use audio::{WM_MIC, WM_VOLUME};
@@ -60,11 +62,13 @@ use screen::WM_SCREENEVENT;
 use notify::{Row, RowState, Toast};
 use weather::WM_WEATHER;
 use focus::Focus;
-use render::{Bubble, BubbleKind, Button, Card, HealthView, ListView, Page, Renderer, View, LIST_ROWS, NOTE_ROWS, PAGES};
+use render::{Bubble, BubbleKind, Button, Card, HealthView, ListView, Page, View, LIST_ROWS, NOTE_ROWS, PAGES};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_AUTOSTART_DONE: u32 = WM_APP + 16;
+const WM_RELAYOUT: u32 = WM_APP + 19;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const HOST_CLASS: PCWSTR = w!("PuwNotchHost");
 const T_CHECK: usize = 2;
 const T_DWELL: usize = 3;
 const T_ALERT: usize = 4;
@@ -78,6 +82,7 @@ const NOTES_MAX: usize = 30;
 const CARET_MS: u32 = 530;
 const CHECK_MS: u32 = 500;
 static ACTIVITY_SHOWN: AtomicBool = AtomicBool::new(true);
+static RELAYOUT_DUE: AtomicBool = AtomicBool::new(false);
 const TRIM_TICKS: u32 = 10;
 const RETRIM_TICKS: u32 = 120;
 const PAGE_TRIM_TICKS: u32 = 4;
@@ -85,6 +90,9 @@ const PAGE_TRIM_TICKS: u32 = 4;
 fn trim_due(still: u32, after: u32) -> bool {
     still == after || (still > after && still % RETRIM_TICKS == 0)
 }
+const FRAME_STALL_MS: u32 = 50;
+const TIMED_FRAME_MS: u32 = 16;
+const MAX_WAITABLES: usize = 63;
 const LIQUID_FAST_MS: u32 = 16;
 const LIQUID_IDLE_MS: u32 = 160;
 const LIQUID_BURST: Duration = Duration::from_millis(800);
@@ -145,21 +153,43 @@ impl SeekDrag {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct RowEdit {
+    owner: HWND,
+    row: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct OpenWork {
+    pill: bool,
+    music: bool,
+    usage: bool,
+    localsend: bool,
+}
+
+fn open_work(windows: impl Iterator<Item = (Mode, bool, Page)>) -> OpenWork {
+    let mut work = OpenWork::default();
+    for (mode, hidden, page) in windows {
+        let open = render::visible_page(mode, hidden, page);
+        work.pill |= !hidden && matches!(mode, Mode::Collapsed | Mode::Peek);
+        work.music |= open == Some(Page::Music);
+        work.usage |= open == Some(Page::Usage);
+        work.localsend |= open == Some(Page::LocalSend) && render::page_shown(Page::LocalSend);
+    }
+    work
+}
+
 struct App {
-    hwnd: HWND,
-    notch: Notch,
-    renderer: Renderer,
-    scale: f32,
-    monitor: RECT,
-    win: (i32, i32, i32, i32),
+    host: HWND,
+    windows: Vec<NotchWin>,
+    look: Look,
+    minimal: bool,
+    live: bool,
+    work: OpenWork,
     monitor_choice: monitor::Choice,
     monitors: Vec<monitor::Monitor>,
-    monitor_missing: bool,
-    hidden: bool,
-    tracking: bool,
-    hover_in: bool,
-    animating: bool,
-    last_frame: Instant,
+    monitors_missing: usize,
+    monitor_fallback: bool,
     taskbar_created: u32,
     time: String,
     date: String,
@@ -167,14 +197,12 @@ struct App {
     notifications: notify::Watcher,
     banner: Option<Toast>,
     banner_at: Instant,
-    banner_swap_at: Option<Instant>,
     banner_paused: bool,
-    lyrics_open: bool,
     usb_last: Option<(String, usb::Change, Instant)>,
     last_brightness: Option<u8>,
     audio: Option<audio::Audio>,
     mic_muted: Option<bool>,
-    audio_ticks: u8,
+    ticks: u8,
     music: music::Music,
     usage: usage::Monitor,
     approve: approve::Server,
@@ -187,75 +215,40 @@ struct App {
     conn_list: Option<ConnList>,
     vpn_was_up: bool,
     vpn_lost: Option<Instant>,
-    usage_tab: usize,
-    usage_tab_chosen: bool,
     track: Option<music::Track>,
-    seek_drag: Option<SeekDrag>,
-    robot: robot::Robot,
     robot_on: bool,
-    style: notch::Style,
-    robot_at: Instant,
     paused_since: Option<Instant>,
     started: Instant,
-    hovered_button: Option<Button>,
-    last_foreground: Option<(isize, RECT)>,
-    rested: u32,
-    liquid_fast_until: Instant,
-    liquid_polled: Instant,
-    focus_mins: u64,
-    logged_open: bool,
-    last_gap_log: Option<Instant>,
-    motion: MotionProbe,
     last_slow_tick: Option<Instant>,
-    nav_open: bool,
-    page: Page,
     todo: todo::Todo,
     tasks: task::Tasks,
-    task_sel: Option<usize>,
-    task_pick: (i32, u32),
     task_alert: Option<task_alert::Alert>,
+    task_alert_drawn: Instant,
     settings_win: Option<settings_win::SettingsWin>,
     task_pending: Vec<usize>,
     task_minute: u64,
-    task_scroll: usize,
     today: u32,
     draft: String,
-    editing: bool,
-    edit_item: Option<usize>,
+    editing_hwnd: Option<HWND>,
+    edit_item: Option<RowEdit>,
     caret: bool,
-    todo_scroll: usize,
     notes: Vec<notify::Note>,
-    note_scroll: usize,
-    note_pos: f32,
     health: health::Health,
     activity: activity::Watch,
     reminder: Option<BubbleKind>,
     task_bubble: Option<(Option<f32>, &'static str)>,
-    bubble_kind: Option<BubbleKind>,
-    bubble_since: Instant,
     focus: Focus,
-    settings_open: Option<Card>,
-    page_anim: Option<(anim::PageMorph<Page>, Instant)>,
-    icons_morphing: bool,
-    active_page: Option<Page>,
     prev_foreground: HWND,
     high_surrogate: Option<u16>,
     weather: weather::Weather,
     wx: weather::State,
     city_draft: String,
     awaiting_city: bool,
-    page_since: Instant,
-    chart_since: Instant,
     unit: weather::Unit,
     sun_view: bool,
-    cal_year: i32,
-    cal_month: u32,
-    cal_sel: u32,
-    cal_lunar: bool,
-    cal_zone: Option<f64>,
-    cal_zone_at: Option<Instant>,
     unit_chosen: bool,
     localsend: localsend::LocalSend,
+    picker_from: Option<HWND>,
 }
 
 thread_local! {
@@ -263,40 +256,93 @@ thread_local! {
 }
 
 impl App {
-    fn find_monitor(&mut self) -> monitor::Monitor {
-        self.monitors = monitor::enumerate();
-        let found = monitor::resolve(&self.monitors, &self.monitor_choice);
-        self.monitor_missing = found.is_some_and(|f| f.fallback);
-        found.map_or_else(monitor::primary_fallback, |f| f.monitor.clone())
+    fn window_at(&self, hwnd: HWND) -> Option<usize> {
+        self.windows.iter().position(|w| w.hwnd == hwnd)
     }
 
-    fn layout(&mut self) {
-        let found = self.find_monitor();
-        let (scale, win) = monitor::window_bounds(found.rect, found.dpi, MAX_W, MAX_H);
-        if (self.monitor, self.scale) != (found.rect, scale) {
-            let r = found.rect;
-            let missing = if self.monitor_missing { ", the saved one is disconnected" } else { "" };
-            system::log(&format!("notch on {} {} at {},{} ({}%){missing}", found.device, found.label(), r.left, r.top, found.scale_percent()));
-        }
-        (self.monitor, self.scale, self.win) = (found.rect, scale, win);
+    fn all_hidden(&self) -> bool {
+        self.windows.iter().all(|w| w.hidden)
     }
 
-    fn relayout(&mut self, reset_liquid: bool) {
-        let (old_monitor, old_scale) = (self.monitor, self.scale);
-        self.renderer.reset_placement();
-        self.layout();
-        let moved = self.monitor != old_monitor || (self.scale - old_scale).abs() > 0.001;
-        if reset_liquid || moved {
-            self.renderer.reset_liquid();
-            self.bump_liquid_poll();
+    fn in_alert(&self) -> bool {
+        self.windows.iter().any(NotchWin::in_alert)
+    }
+
+    fn has_room(&self) -> bool {
+        self.windows.iter().any(NotchWin::has_room)
+    }
+
+    fn apply_look(&mut self) {
+        for w in &mut self.windows {
+            self.look.apply(&mut w.renderer);
         }
-        self.last_foreground = None;
-        self.check_screen(self.notch.is_settled_rest());
-        self.redraw();
-        if moved {
-            self.kick();
+    }
+
+    fn list_monitors(&mut self) -> Vec<monitor::Monitor> {
+        let listed = monitor::enumerate();
+        if !listed.is_empty() {
+            self.monitors = listed;
+        }
+        let set = monitor::resolve_many(&self.monitors, &self.monitor_choice);
+        (self.monitors_missing, self.monitor_fallback) = (set.missing, set.fallback);
+        if set.monitors.is_empty() { vec![monitor::primary_fallback()] } else { set.monitors.into_iter().cloned().collect() }
+    }
+
+    fn reconcile_monitors(&mut self, reset_liquid: bool) {
+        let missing_before = self.monitors_missing;
+        let wanted = self.list_monitors();
+        if self.monitors_missing != missing_before {
+            system::log(&format!("saved monitors disconnected: {}{}", self.monitors_missing, if self.monitor_fallback { ", using the primary" } else { "" }));
+        }
+        let open: Vec<&str> = self.windows.iter().map(|w| w.monitor_id.as_str()).collect();
+        let plan = monitor::reuse_plan(&open, &wanted.iter().map(|m| m.id.as_str()).collect::<Vec<_>>());
+        let leaving: Vec<HWND> = (0..self.windows.len()).filter(|i| !plan.contains(&Some(*i))).map(|i| self.windows[i].hwnd).collect();
+        self.leave_editing(&leaving);
+        let alerting = self.approval.is_some() || self.in_alert();
+        let mut before: Vec<Option<NotchWin>> = std::mem::take(&mut self.windows).into_iter().map(Some).collect();
+        let kept: Vec<Option<NotchWin>> = plan.into_iter().map(|at| at.and_then(|i| before[i].take())).collect();
+        drop(before);
+        let mut fresh = Vec::new();
+        for (on, kept) in wanted.iter().zip(kept) {
+            let (w, changed) = match kept {
+                Some(mut w) => {
+                    let moved = w.place(on, reset_liquid);
+                    (w, moved)
+                }
+                None => match self.open_window(on, alerting) {
+                    Ok(w) => (w, true),
+                    Err(e) => {
+                        system::log(&format!("no notch on {} {}: {e}", on.device, on.label()));
+                        continue;
+                    }
+                },
+            };
+            fresh.push(changed);
+            self.windows.push(w);
+        }
+        self.check_screens();
+        for (at, changed) in fresh.into_iter().enumerate() {
+            self.redraw(at);
+            if changed {
+                self.kick(at);
+            }
+            let w = &self.windows[at];
+            if !w.hidden {
+                unsafe { let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE); }
+            }
         }
         self.refresh_settings_win();
+    }
+
+    fn open_window(&self, on: &monitor::Monitor, alerting: bool) -> windows::core::Result<NotchWin> {
+        let mut w = NotchWin::open(on, &self.look, self.minimal)?;
+        w.notch.set_live(self.live);
+        w.renderer.localsend = self.localsend.snapshot();
+        show_usage(&mut w, &self.usage.snapshot());
+        if let Some(t) = self.banner.as_ref().filter(|_| alerting) {
+            w.raise(t, None);
+        }
+        Ok(w)
     }
 
     fn refresh_settings_win(&mut self) {
@@ -315,146 +361,177 @@ impl App {
         }
         self.monitor_choice = choice;
         system::save_settings(self.settings());
-        self.relayout(false);
-    }
-
-    fn liquid_active(&self) -> bool {
-        !self.hidden && self.renderer.glass && self.renderer.glass_style == notch::GlassStyle::Liquid
-    }
-
-    fn bump_liquid_poll(&mut self) {
-        self.liquid_fast_until = Instant::now() + LIQUID_BURST;
+        self.reconcile_monitors(false);
     }
 
     fn sync_page_work(&mut self) {
-        let page = render::visible_page(self.notch.mode, self.hidden, self.page);
-        self.music.set_pill_visible(!self.hidden && matches!(self.notch.mode, Mode::Collapsed | Mode::Peek));
-        if self.active_page != page {
-            self.active_page = page;
-            self.music.set_page_open(page == Some(Page::Music));
-            let notes = page.is_some() && render::page_shown(Page::Notify);
-            self.renderer.set_page_open(notes);
-            self.usage.set_page_open(page == Some(Page::Usage));
-            self.localsend.set_page_open(page == Some(Page::LocalSend) && render::page_shown(Page::LocalSend));
-            if page == Some(Page::LocalSend) {
-                self.renderer.localsend = self.localsend.snapshot();
+        let work = open_work(self.windows.iter().map(|w| (w.notch.mode, w.hidden, w.page)));
+        self.music.set_pill_visible(work.pill);
+        if work != self.work {
+            self.work = work;
+            self.music.set_page_open(work.music);
+            self.usage.set_page_open(work.usage);
+            self.localsend.set_page_open(work.localsend);
+        }
+        let mut wants_notes = false;
+        for w in &mut self.windows {
+            let page = render::visible_page(w.notch.mode, w.hidden, w.page);
+            if w.active_page != page {
+                w.active_page = page;
+                let notes = page.is_some() && render::page_shown(Page::Notify);
+                w.renderer.set_page_open(notes);
+                wants_notes |= notes;
+                if page == Some(Page::LocalSend) {
+                    w.renderer.localsend = self.localsend.snapshot();
+                }
             }
-            if notes { self.refresh_notes(); }
+        }
+        if wants_notes {
+            self.refresh_notes();
         }
     }
 
-    fn redraw(&mut self) {
+    fn redraw_all(&mut self) {
+        for at in 0..self.windows.len() {
+            self.redraw(at);
+        }
+    }
+
+    fn redraw_resting(&mut self) {
+        for at in 0..self.windows.len() {
+            if !self.windows[at].animating {
+                self.redraw(at);
+            }
+        }
+    }
+
+    fn show_bubble_change(&mut self) {
+        let want = self.bubble_wanted();
+        for at in 0..self.windows.len() {
+            if self.windows[at].animating {
+                continue;
+            }
+            if self.windows[at].sync_bubble(want) {
+                self.kick(at);
+            } else {
+                self.redraw(at);
+            }
+        }
+    }
+
+    fn redraw(&mut self, at: usize) {
         self.sync_page_work();
-        if self.hidden && self.notch.is_hidden() { return; }
-        if self.sync_bubble() {
-            self.kick();
+        if self.windows[at].is_gone() { return; }
+        let want = self.bubble_wanted();
+        if self.windows[at].sync_bubble(want) {
+            self.kick(at);
         }
-        if self.notch.mode != Mode::Expanded {
-            self.page_since = Instant::now();
+        let (row, scroll) = (self.row_edit(at), self.scroll(at));
+        let editing = self.edits(at);
+        let foreign_row = self.edit_item.is_some() && row.is_none();
+        let w = &mut self.windows[at];
+        if w.notch.mode != Mode::Expanded {
+            w.page_since = Instant::now();
         }
-        let eyes = self.robot_eyes();
-        let (x, y, w, h) = self.win;
+        let eyes = w.robot_eyes(self.battery);
+        let (x, y, width, height) = w.win;
         let now = system::now_stamp();
-        let cal = self.cal_view(now);
+        let cal = w.cal_view(now);
         let view = View {
-            mode: self.notch.mode,
-            size: self.notch.size(),
+            mode: w.notch.mode,
+            size: w.notch.size(),
             time: &self.time,
             date: &self.date,
             battery: self.battery,
             banner: self.banner.as_ref(),
-            music: self.seek_drag.as_ref().map(|drag| &drag.track).or(self.track.as_ref()),
-            live: self.notch.live,
+            music: w.seek_drag.as_ref().map(|drag| &drag.track).or(self.track.as_ref()),
+            live: w.notch.live,
             robot: eyes,
             phase: self.started.elapsed().as_secs_f32(),
             banner_age: self.banner_at.elapsed().as_secs_f32(),
-            lyrics: self.lyrics_wide(),
-            hovered: self.hovered_button,
-            page: self.page,
-            morph: self.page_morph(),
+            lyrics: w.lyrics_wide(),
+            hovered: w.hovered_button,
+            page: w.page,
+            morph: w.page_morph(),
             list: ListView {
                 counts: self.todo.counts(self.today),
                 remind_before: self.todo.remind_before,
                 now,
-                draft: if self.page == Page::Weather { &self.city_draft } else { &self.draft },
-                editing: self.editing,
-                edit_item: self.edit_item,
+                draft: if w.page == Page::Weather { &self.city_draft } else if foreign_row { "" } else { &self.draft },
+                editing,
+                edit_item: row,
                 caret: self.caret,
-                scroll: self.scroll(),
-                note_pos: self.note_pos,
+                scroll,
+                note_pos: w.note_pos,
             },
             todos: &self.todo.items,
             notes: &self.notes,
-            focus: &self.focus, health: HealthView { h: &self.health, now: todo::minutes(now), minute_of_day: minute_of_day(now), settings: self.settings_open },
+            focus: &self.focus, health: HealthView { h: &self.health, now: todo::minutes(now), minute_of_day: minute_of_day(now), settings: w.settings_open },
             weather: &self.wx,
-            page_age: self.page_since.elapsed().as_secs_f32(),
-            chart_age: self.page_since.max(self.chart_since).elapsed().as_secs_f32(),
+            page_age: w.page_since.elapsed().as_secs_f32(),
+            chart_age: w.page_since.max(w.chart_since).elapsed().as_secs_f32(),
             unit: self.unit, sun_view: self.sun_view, cal,
-            task: render::TaskView { tasks: Some(&self.tasks), now, sel: self.task_sel, pick: (self.settings_open == Some(Card::TaskDate)).then_some(self.task_pick) },
-            bubble: self.bubble_kind.filter(|_| !self.notch.bubble_gone()).map(|kind| Bubble { kind, t: self.notch.bubble(), size: self.notch.bubble_size(), age: self.bubble_since.elapsed().as_secs_f32() }),
+            task: render::TaskView { tasks: Some(&self.tasks), now, sel: w.task_sel, pick: (w.settings_open == Some(Card::TaskDate)).then_some(w.task_pick) },
+            bubble: w.bubble_kind.filter(|_| !w.notch.bubble_gone()).map(|kind| Bubble { kind, t: w.notch.bubble(), size: w.notch.bubble_size(), age: w.bubble_since.elapsed().as_secs_f32() }),
         };
-        self.renderer.banner_queued = self.conn_queue.iter().filter(|t| t.kind() == notify::BannerKind::Notification).count();
-        self.renderer.banner_swap = self.banner_swap_at.map_or(1.0, |t0| (t0.elapsed().as_secs_f32() / anim::BANNER_SWAP_S).min(1.0));
-        self.icons_morphing = self.renderer.present(self.hwnd, x, y, w, h, self.scale, &view).unwrap_or(false);
-        if self.icons_morphing && !self.animating {
-            self.kick();
+        w.renderer.banner_queued = self.conn_queue.iter().filter(|t| t.kind() == notify::BannerKind::Notification).count();
+        w.renderer.banner_swap = if w.renderer.banner_prev.is_some() { banner_swap(self.banner_at) } else { 1.0 };
+        w.icons_morphing = w.renderer.present(w.hwnd, x, y, width, height, w.scale, &view).unwrap_or(false);
+        if w.icons_morphing && !w.animating {
+            self.kick(at);
         }
     }
 
-    fn focus_ring_only(&mut self) -> bool {
+    fn focus_ring_only(&mut self, at: usize) -> bool {
         let now = Instant::now();
         let mins = self.focus.remaining(now).as_secs().div_ceil(60);
-        let same_figure = std::mem::replace(&mut self.focus_mins, mins) == mins;
-        let bubble_only = self.notch.mode != Mode::Expanded && !self.animating && self.bubble_kind == Some(BubbleKind::Focus);
-        same_figure && bubble_only && self.renderer.ring_frame(self.focus.fill(self.focus.seg, now)).unwrap_or(false)
-    }
-
-    fn halo_live(&self) -> bool {
-        !self.hidden && self.notch.mode == Mode::Expanded && self.renderer.halos_live()
-    }
-
-    fn liquid_poll_left_ms(&self, now: Instant) -> u32 {
-        let since = now.saturating_duration_since(self.liquid_polled).as_millis();
-        (self.liquid_wait_ms(now) as u128).saturating_sub(since) as u32
-    }
-
-    fn liquid_wait_ms(&self, now: Instant) -> u32 {
-        self.renderer.liquid_wait_ms(now, liquid_poll_ms(now, self.liquid_fast_until))
+        let fill = self.focus.fill(self.focus.seg, now);
+        let w = &mut self.windows[at];
+        let same_figure = std::mem::replace(&mut w.focus_mins, mins) == mins;
+        let bubble_only = w.notch.mode != Mode::Expanded && !w.animating && w.bubble_kind == Some(BubbleKind::Focus);
+        same_figure && bubble_only && w.renderer.ring_frame(fill).unwrap_or(false)
     }
 
     fn wait_mode(&self) -> WaitMode {
         let now = Instant::now();
-        if self.animating && !(self.hidden && self.notch.is_hidden()) {
-            WaitMode::Animate(self.renderer.frame_waitable())
-        } else if self.halo_live() {
-            let halo_ms = self.renderer.halo_wait_ms().unwrap_or(0);
-            let ms = if self.liquid_active() { halo_ms.min(self.liquid_poll_left_ms(now)) } else { halo_ms };
-            if halo_ms == 0 { WaitMode::Animate(self.renderer.frame_waitable()) } else { WaitMode::Timed(ms) }
-        } else if self.liquid_active() {
-            WaitMode::Timed(self.liquid_wait_ms(now))
-        } else {
-            WaitMode::Idle
+        let alert = self.task_alert.as_ref().is_some_and(|a| a.animating()).then_some(Want::After(TIMED_FRAME_MS));
+        wait_for(self.windows.iter().map(|w| w.want(now)).chain(alert))
+    }
+
+    fn on_wait_ready(&mut self, signaled: Option<HANDLE>) {
+        let now = Instant::now();
+        for at in 0..self.windows.len() {
+            if self.windows[at].is_due(now, signaled) {
+                self.step_window(at, now);
+            }
+        }
+        if let Some(alert) = self.task_alert.as_mut().filter(|a| a.animating()) {
+            if self.task_alert_drawn.elapsed().as_millis() + 1 >= TIMED_FRAME_MS as u128 {
+                self.task_alert_drawn = Instant::now();
+                alert.draw(&self.tasks, system::now_stamp());
+            }
         }
     }
 
-    fn on_wait_ready(&mut self) {
-        if self.animating {
-            self.frame();
+    fn step_window(&mut self, at: usize, now: Instant) {
+        let w = &mut self.windows[at];
+        if w.animating {
+            self.frame(at);
             return;
         }
-        let now = Instant::now();
-        if self.liquid_active() && self.liquid_poll_left_ms(now) == 0 {
-            self.liquid_polled = now;
-            if self.renderer.poll_liquid_backdrop() {
-                self.bump_liquid_poll();
-                if !self.renderer.glass_frame().unwrap_or(false) {
-                    self.redraw();
+        w.last_frame = now;
+        if w.liquid_due(now) {
+            w.liquid_polled = now;
+            if w.renderer.poll_liquid_backdrop() {
+                w.bump_liquid_poll();
+                if !w.renderer.glass_frame().unwrap_or(false) {
+                    self.redraw(at);
+                    return;
                 }
-                return;
             }
         }
-        if self.halo_live() && !self.renderer.halo_frame().unwrap_or(false) {
-            self.redraw();
+        if w.halo_live() && w.halo_due() && !w.renderer.halo_frame().unwrap_or(false) {
+            self.redraw(at);
         }
     }
 
@@ -467,28 +544,8 @@ impl App {
             .or(self.focus.running().then_some(BubbleKind::Focus))
     }
 
-    fn sync_bubble(&mut self) -> bool {
-        let want = self.bubble_wanted();
-        if let (Some(w), Some(k)) = (want, self.bubble_kind) {
-            if w.same_slot(k) {
-                let changed = self.bubble_kind != Some(w);
-                self.bubble_kind = Some(w);
-                return self.notch.set_bubble(true) || changed;
-            }
-        }
-        if !self.notch.bubble_gone() {
-            return self.notch.set_bubble(false);
-        }
-        let changed = self.bubble_kind != want;
-        if changed && want.is_some() {
-            self.bubble_since = Instant::now();
-        }
-        self.bubble_kind = want;
-        self.notch.set_bubble(want.is_some()) || changed
-    }
-
-    fn bubble_click(&mut self, x: f32, y: f32) -> bool {
-        let Some(kind) = self.bubble_kind.filter(|_| self.renderer.bubble_hit(x, y)) else { return false };
+    fn bubble_click(&mut self, at: usize, x: f32, y: f32) -> bool {
+        let Some(kind) = self.windows[at].bubble_kind.filter(|_| self.windows[at].renderer.bubble_hit(x, y)) else { return false };
         let page = match kind {
             BubbleKind::Focus => Page::Focus,
             BubbleKind::Drink | BubbleKind::Stand => {
@@ -499,210 +556,156 @@ impl App {
             BubbleKind::LocalSend(_) => Page::LocalSend,
         };
         if render::page_shown(page) {
-            self.cancel_task_edit();
-            self.end_edit();
-            self.page = page;
-            self.hover_in = true;
-            self.notch.open_panel();
+            self.leave_editing(&[self.windows[at].hwnd]);
+            self.windows[at].open_page(page);
         }
-        self.kick();
+        self.kick(at);
+        self.redraw_resting();
         true
     }
 
-    fn kick(&mut self) {
+    fn kick(&mut self, at: usize) {
         self.sync_page_work();
-        if self.hidden && self.notch.is_hidden() { return; }
-        if !self.animating {
-            self.animating = true;
-            self.last_frame = Instant::now();
-        }
+        self.windows[at].start_motion();
     }
 
-    fn bars_active(&self) -> bool {
-        let playing = self.track.as_ref().is_some_and(|t| t.playing);
-        let bars = playing && matches!(self.notch.mode, Mode::Collapsed | Mode::Peek);
-        let aurora = playing && self.notch.mode == Mode::Expanded && self.page == Page::Music;
-        !self.hidden && (bars || aurora || self.robot.visible())
+    fn kick_all(&mut self) {
+        self.sync_page_work();
+        for w in &mut self.windows {
+            w.start_motion();
+        }
     }
 
     fn settings(&self) -> system::Settings {
-        system::Settings { pages: render::pages_on(), minimal: self.notch.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.style, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, glass: self.renderer.glass, glass_style: self.renderer.glass_style, theme: self.renderer.theme, glass_tint: self.renderer.glass_tint, glass_blur: self.renderer.glass_blur, monitor: self.monitor_choice.clone() }
+        system::Settings { pages: render::pages_on(), minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone() }
     }
 
     fn refresh_robot(&mut self) {
-        let allowed = self.robot_on && !self.hidden && self.notch.mode == Mode::Collapsed && !self.notch.live;
-        if self.robot.update(idle_seconds(), allowed) || (self.robot.visible() && !self.animating) {
-            self.kick();
+        let idle = idle_seconds();
+        for at in 0..self.windows.len() {
+            let w = &mut self.windows[at];
+            let allowed = self.robot_on && !w.hidden && w.notch.mode == Mode::Collapsed && !w.notch.live;
+            if w.robot.update(idle, allowed) || (w.robot.visible() && !w.animating) {
+                self.kick(at);
+            }
         }
     }
 
-    fn robot_eyes(&mut self) -> Option<robot::Eyes> {
-        if !self.robot.visible() {
-            self.robot_at = Instant::now();
-            return None;
-        }
-        let dt = self.robot_at.elapsed().as_secs_f32().min(0.1);
-        self.robot_at = Instant::now();
-        let mut p = POINT::default();
-        let cursor = unsafe { GetCursorPos(&mut p) }.is_ok().then(|| {
-            let cx = (self.win.0 + self.win.2 / 2) as f32;
-            let cy = self.win.1 as f32 + self.top_px() + self.notch.size()[1] * self.scale / 2.0;
-            let (half_w, h) = (((self.monitor.right - self.monitor.left) as f32 / 2.0).max(1.0), ((self.monitor.bottom - self.monitor.top) as f32).max(1.0));
-            (((p.x as f32 - cx) / half_w).clamp(-1.0, 1.0), ((p.y as f32 - cy) / h).clamp(-1.0, 1.0))
-        });
-        let mood = match self.battery {
-            Some(b) if b.percent <= 20 && !b.charging => robot::Mood::Low,
-            _ => robot::Mood::Normal,
-        };
-        Some(self.robot.step(dt, cursor, mood))
-    }
-
-    fn page_morph(&self) -> Option<anim::PageMorph<Page>> {
-        self.page_anim.map(|(m, t0)| m.at(t0.elapsed().as_secs_f32() / anim::PAGE_MORPH_S))
-    }
-
-    fn change_page(&mut self, to: Page, dir: i32) {
-        let running = self.page_morph();
-        self.page_anim = Some((anim::PageMorph::start(running.as_ref(), self.page, to, dir), Instant::now()));
-        self.page = to;
-        self.chart_since = Instant::now();
-    }
-
-    fn frame(&mut self) {
+    fn frame(&mut self, at: usize) {
         let now = Instant::now();
-        let gap = (now - self.last_frame).as_secs_f32();
         let period = refresh_period_s();
+        let want = self.bubble_wanted();
+        let playing = self.track.as_ref().is_some_and(|t| t.playing);
+        let w = &mut self.windows[at];
+        let gap = (now - w.last_frame).as_secs_f32();
         let dt = pace_dt(gap, period);
-        self.last_frame = now;
+        w.last_frame = now;
         let limit = 0.08;
-        if gap > limit && self.animating && self.last_gap_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
-            self.last_gap_log = Some(now);
-            system::log(&format!("late frame: {:.0} ms (mode {:?}, page {})", gap * 1000.0, self.notch.mode, self.page.name()));        }
-        if self.notch.mode != Mode::Expanded {
-            self.lyrics_open = false;
+        if gap > limit && w.last_gap_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+            w.last_gap_log = Some(now);
+            system::log(&format!("late frame: {:.0} ms (mode {:?}, page {})", gap * 1000.0, w.notch.mode, w.page.name()));
         }
-        self.notch.set_wide(self.lyrics_wide());
-        if self.nav_open && self.notch.mode != Mode::Expanded {
-            self.nav_open = false;
-            render::set_nav_open(false);
+        if w.notch.mode != Mode::Expanded {
+            w.lyrics_open = false;
+            w.renderer.nav_open = false;
         }
-        let [pw, ph] = render::panel_size(self.page);
-        self.notch.set_panel([pw, ph + if self.nav_open { render::NAV_EXTRA } else { 0.0 }]);
-        self.sync_bubble();
-        let mut moving = self.notch.step(dt);
-        if self.hidden && self.notch.is_hidden() {
-            self.motion.reset();
-            unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-            self.renderer.set_moving(false);
-            self.animating = false;
+        w.notch.set_wide(w.lyrics_wide());
+        let [pw, ph] = render::panel_size(w.page);
+        w.notch.set_panel([pw, ph + if w.renderer.nav_open { render::NAV_EXTRA } else { 0.0 }]);
+        w.sync_bubble(want);
+        let mut moving = w.notch.step(dt);
+        if w.is_gone() {
+            w.motion.reset();
+            unsafe { let _ = ShowWindow(w.hwnd, SW_HIDE); }
+            w.renderer.set_moving(false);
+            w.animating = false;
+            self.settle_banner(at);
             return;
         }
-        if let Some(line) = self.motion.sample(moving, gap, period, self.notch.mode) {
+        if let Some(line) = w.motion.sample(moving, gap, period, w.notch.mode) {
             system::log(&line);
         }
-        let goal = self.note_scroll as f32;
-        if self.note_pos != goal {
-            self.note_pos = anim::follow(self.note_pos, goal, dt, anim::LIST_GLIDE_RATE);
-            if (goal - self.note_pos).abs() < 0.01 {
-                self.note_pos = goal;
+        let goal = w.note_scroll as f32;
+        if w.note_pos != goal {
+            w.note_pos = anim::follow(w.note_pos, goal, dt, anim::LIST_GLIDE_RATE);
+            if (goal - w.note_pos).abs() < 0.01 {
+                w.note_pos = goal;
             }
             moving = true;
         }
-        let morphing = match self.page_morph() {
-            Some(m) if !m.done() => true,
-            Some(_) => {
-                self.page_anim = None;
-                false
-            }
-            None => false,
-        };
-        let banner_swapping = match self.banner_swap_at {
-            Some(t0) if t0.elapsed().as_secs_f32() < anim::BANNER_SWAP_S => true,
-            Some(_) => {
-                self.banner_swap_at = None;
-                self.renderer.banner_prev = None;
-                self.renderer.banner_swap = 1.0;
-                false
-            }
-            None => false,
-        };
-        let alert_moving = if let Some(alert) = &mut self.task_alert {
-            if alert.animating() {
-                alert.draw(&self.tasks, system::now_stamp());
-            }
-            alert.animating()
-        } else {
-            false
-        };
-        self.renderer.set_moving(moving);
-        self.redraw();
-        if !(moving || morphing || banner_swapping || self.icons_morphing || self.bars_active() || self.renderer.slow_frames || alert_moving) {
-            self.animating = false;
-            self.rested = 0;
-            self.renderer.release_unseen(render::visible_page(self.notch.mode, self.hidden, self.page));
-            if self.notch.mode != Mode::Alert && self.banner.is_some() {
-                self.banner = None;
-                self.banner_swap_at = None;
-                self.banner_paused = false;
-                self.renderer.banner_prev = None;
-                self.renderer.banner_swap = 1.0;
-                self.renderer.forget_morph("banner");
-                self.activity.forget();
-            }
-            if self.notch.is_settled_rest() {
-                self.rested = TRIM_TICKS;
-                self.trim_memory();
-            }
+        let morphing = w.page_morph().is_some_and(|m| !m.done());
+        if !morphing {
+            w.page_anim = None;
+        }
+        let banner_swapping = w.renderer.banner_prev.is_some() && banner_swap(self.banner_at) < 1.0;
+        if !banner_swapping {
+            w.end_banner_swap();
+        }
+        w.renderer.set_moving(moving);
+        self.redraw(at);
+        let w = &mut self.windows[at];
+        if moving || morphing || banner_swapping || w.icons_morphing || w.bars_active(playing) || w.renderer.slow_frames {
+            return;
+        }
+        w.animating = false;
+        w.rested = 0;
+        w.renderer.release_unseen(render::visible_page(w.notch.mode, w.hidden, w.page));
+        let at_rest = w.notch.is_settled_rest();
+        self.settle_banner(at);
+        if at_rest {
+            self.windows[at].rested = TRIM_TICKS;
+            self.trim_memory(at);
         }
     }
 
-    fn trim_memory(&mut self) {
-        self.renderer.release_unseen(render::visible_page(self.notch.mode, self.hidden, self.page));
-        self.renderer.trim_gpu();
-        unsafe { let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+    fn settle_banner(&mut self, at: usize) {
+        let w = &mut self.windows[at];
+        if w.in_alert() || self.banner.is_none() {
+            return;
+        }
+        w.end_banner_swap();
+        w.renderer.forget_morph("banner");
+        if self.approval.is_none() && !self.windows.iter().any(|w| w.in_alert() || w.animating) {
+            self.banner = None;
+            self.banner_paused = false;
+            self.activity.forget();
+        }
+    }
+
+    fn trim_memory(&mut self, at: usize) {
+        let w = &mut self.windows[at];
+        w.renderer.release_unseen(render::visible_page(w.notch.mode, w.hidden, w.page));
+        w.renderer.trim_gpu();
+        if !self.windows.iter().any(|w| w.animating) {
+            unsafe { let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+        }
     }
 
     fn refresh_music(&mut self) {
         self.track = self.music.snapshot().filter(|_| render::page_shown(Page::Music));
-        if self.seek_drag.as_ref().is_some_and(|drag| !drag.current(self.track.as_ref())) {
-            self.cancel_seek();
-        }
         let playing = self.track.as_ref().is_some_and(|t| t.playing);
         self.paused_since = if self.track.is_some() && !playing { Some(self.paused_since.unwrap_or_else(Instant::now)) } else { None };
-        let live = music::shows_pill(playing, self.paused_since.map(|t| t.elapsed()));
-        if self.notch.set_live(live) || (self.bars_active() && !self.animating) {
-            self.kick();
+        self.live = music::shows_pill(playing, self.paused_since.map(|t| t.elapsed()));
+        for at in 0..self.windows.len() {
+            let w = &mut self.windows[at];
+            if w.seek_drag.as_ref().is_some_and(|drag| !drag.current(self.track.as_ref())) {
+                w.cancel_seek();
+            }
+            if w.notch.set_live(self.live) || (w.bars_active(playing) && !w.animating) {
+                self.kick(at);
+            }
         }
     }
 
-    fn top_px(&self) -> f32 {
-        (self.style.gap_at(self.notch.size()[1]) * self.scale).round()
-    }
-
-    fn set_nav(&mut self, open: bool) {
-        if self.nav_open != open {
-            self.nav_open = open;
-            render::set_nav_open(open);
+    fn set_nav(&mut self, at: usize, open: bool) {
+        if std::mem::replace(&mut self.windows[at].renderer.nav_open, open) != open {
             system::log(if open { "page icons shown" } else { "page icons hidden" });
-            self.kick();
+            self.kick(at);
         }
-    }
-
-    fn cursor_inside(&self) -> bool {
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
-            return false;
-        }
-        let (half, h) = notch::hover_area(self.notch.size());
-        let h = if self.nav_open && self.notch.mode == Mode::Expanded { h.max(render::panel_size(self.page)[1] + render::NAV_EXTRA) } else { h };
-        let (half, h) = (half * self.scale, h * self.scale);
-        let cx = (self.win.0 + self.win.2 / 2) as f32;
-        let (x, y) = (p.x as f32, (p.y - self.win.1) as f32);
-        (x - cx).abs() <= half && y >= 0.0 && y <= h + self.top_px()
     }
 
     fn refresh_audio(&mut self) {
-        let hwnd = self.hwnd;
+        let hwnd = self.host;
         let Some(a) = &mut self.audio else { return };
         if a.watch_speaker(hwnd) {
             connectivity::nudge();
@@ -734,93 +737,84 @@ impl App {
         self.show_banner(status_toast("USB", usb::device_name(path), state, None, icon), ALERT_MS);
     }
 
-    fn release_stale_hover(&mut self) {
+    fn release_stale_hover(&mut self, at: usize) {
         let lbtn_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
-        if self.seek_drag.is_some() && !lbtn_down {
-            self.cancel_seek();
+        let typing = self.edits(at) && matches!(self.windows[at].page, Page::Todo | Page::Weather);
+        let files_welcome = lbtn_down && render::page_shown(Page::LocalSend) && self.banner_target(at).is_none() && self.approval.is_none();
+        let w = &mut self.windows[at];
+        if w.seek_drag.is_some() && !lbtn_down {
+            w.cancel_seek();
         }
-        if lbtn_down
-            && self.seek_drag.is_none()
-            && !self.hidden
-            && render::page_shown(Page::LocalSend)
-            && self.banner_target().is_none()
-            && self.approval.is_none()
-            && self.notch.mode != Mode::Expanded
-            && self.cursor_inside()
-        {
-            self.page = Page::LocalSend;
-            self.hover_in = true;
-            self.notch.open_panel();
-            self.kick();
+        if files_welcome && w.seek_drag.is_none() && w.has_room() && w.cursor_inside() {
+            w.open_page(Page::LocalSend);
+            self.kick(at);
             return;
         }
-        if !self.cursor_inside() {
-            self.resume_banner();
-        }
-        let typing = self.editing && matches!(self.page, Page::Todo | Page::Weather);
-        if self.seek_drag.is_some() || !notch::hover_stale(self.notch.mode, self.hover_in, typing, self.cursor_inside()) {
+        if w.seek_drag.is_some() || !notch::hover_stale(w.notch.mode, w.hover_in, typing, w.cursor_inside()) {
             return;
         }
-        self.hover_in = false;
-        self.tracking = false;
-        self.hovered_button = None;
-        unsafe { let _ = KillTimer(Some(self.hwnd), T_DWELL); }
-        self.notch.on_leave();
-        self.kick();
-    }
-
-    fn keep_on_top(&self) {
-        if self.hidden {
-            return;
-        }
-        let p = self.renderer.placed();
-        let mut actual = RECT::default();
-        let drifted = p.2 > 0
-            && p.3 > 0
-            && unsafe { GetWindowRect(self.hwnd, &mut actual) }.is_ok()
-            && (actual.left, actual.top, actual.right - actual.left, actual.bottom - actual.top) != p;
-        if drifted {
-            unsafe { let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), p.0, p.1, p.2, p.3, SWP_NOACTIVATE); }
-        } else if screen::buried(self.hwnd) {
-            unsafe { let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
-        }
+        w.hover_in = false;
+        w.tracking = false;
+        w.hovered_button = None;
+        w.stop_dwell();
+        w.notch.on_leave();
+        self.kick(at);
     }
 
     fn beat(&mut self) {
         BEAT.store(unix_ms(), Ordering::Relaxed);
-        WHERE.store(self.notch.mode as u8 * 16 + PAGES.iter().position(|p| *p == self.page).unwrap_or(0) as u8, Ordering::Relaxed);
-        let open = self.notch.mode == Mode::Expanded;
-        if open != self.logged_open {
-            self.logged_open = open;
-            system::log(&if open { format!("panel open: {}", self.page.name()) } else { "panel closed".to_string() });
+        if let Some(w) = self.windows.iter().find(|w| w.notch.mode == Mode::Expanded).or(self.windows.first()) {
+            WHERE.store(w.notch.mode as u8 * 16 + PAGES.iter().position(|p| *p == w.page).unwrap_or(0) as u8, Ordering::Relaxed);
         }
+        self.windows.iter_mut().for_each(NotchWin::log_panel);
     }
 
-    fn check_screen(&mut self, sample: bool) {
-        let cx = self.win.0 + self.win.2 / 2;
-        let pill_w = notch::target(Mode::Collapsed, self.notch.live)[0];
-        match screen::check(self.hwnd, cx, self.monitor, self.scale, pill_w, sample, &mut self.last_foreground) {
-            screen::Check::Fullscreen => self.set_hidden(true),
-            screen::Check::Settling => {
-                self.set_hidden(false);
-                unsafe { SetTimer(Some(self.hwnd), T_SETTLE, SETTLE_MS, None) };
-            }
-            screen::Check::Unknown => self.set_hidden(false),
-            screen::Check::Busy(busy) => {
-                self.set_hidden(false);
-                if sample {
-                    let before = self.notch.mode;
-                    self.notch.report_busy(busy);
-                    if self.notch.mode != before {
-                        let fg = screen::class_name(unsafe { GetForegroundWindow() });
-                        system::log(&if busy { format!("thin line: content under the pill, foreground {fg}") } else { "back to the pill".to_string() });
-                        self.kick();
-                    }
-                    if !busy && self.notch.obstructed() {
-                        unsafe { SetTimer(Some(self.hwnd), T_SETTLE, SETTLE_MS, None) };
+    fn check_screens(&mut self) {
+        let own: Vec<HWND> = self.windows.iter().map(|w| w.hwnd).chain([self.host]).collect();
+        let snap = screen::snapshot(&own);
+        let covered: Vec<RECT> = self.monitors.iter().map(|m| m.rect).filter(|r| snap.covering(*r).is_some()).collect();
+        for at in 0..self.windows.len() {
+            let w = &mut self.windows[at];
+            let cx = w.win.0 + w.win.2 / 2;
+            let pill_w = notch::target(Mode::Collapsed, w.notch.live)[0];
+            let sample = w.notch.is_settled_rest();
+            let elsewhere = covered.iter().any(|r| *r != w.monitor);
+            match screen::check(&snap, cx, w.monitor, w.scale, pill_w, sample, &mut w.last_foreground, elsewhere) {
+                screen::Check::Fullscreen => {
+                    let by = snap.covering(self.windows[at].monitor);
+                    self.set_hidden(at, true, by);
+                }
+                screen::Check::Settling => {
+                    self.set_hidden(at, false, None);
+                    self.check_soon();
+                }
+                screen::Check::Unknown => self.set_hidden(at, false, None),
+                screen::Check::Busy(busy) => {
+                    self.set_hidden(at, false, None);
+                    if sample {
+                        self.report_busy(at, busy);
                     }
                 }
             }
+        }
+    }
+
+    fn check_soon(&self) {
+        unsafe { SetTimer(Some(self.host), T_SETTLE, SETTLE_MS, None) };
+    }
+
+    fn report_busy(&mut self, at: usize, busy: bool) {
+        let w = &mut self.windows[at];
+        let before = w.notch.mode;
+        w.notch.report_busy(busy);
+        let (changed, unsure) = (w.notch.mode != before, !busy && w.notch.obstructed());
+        if changed {
+            let fg = screen::class_name(unsafe { GetForegroundWindow() });
+            system::log(&if busy { format!("thin line: content under the pill, foreground {fg}") } else { "back to the pill".to_string() });
+            self.kick(at);
+        }
+        if unsure {
+            self.check_soon();
         }
     }
 
@@ -836,7 +830,7 @@ impl App {
                 }
             }
         }
-        if self.task_pending.is_empty() || self.hidden {
+        if self.task_pending.is_empty() || self.all_hidden() {
             if minute_changed {
                 if let Some(alert) = &mut self.task_alert {
                     alert.draw(&self.tasks, now);
@@ -853,13 +847,14 @@ impl App {
                     }
                 }
             }
-            None => self.task_alert = task_alert::Alert::open(self.monitor, self.scale, pending),
+            None => {
+                if let Some(w) = self.windows.iter().find(|w| !w.hidden) {
+                    self.task_alert = task_alert::Alert::open(w.monitor, w.scale, pending);
+                }
+            }
         }
         if let Some(alert) = &mut self.task_alert {
             alert.draw(&self.tasks, now);
-            if alert.animating() {
-                self.kick();
-            }
         }
     }
 
@@ -879,7 +874,7 @@ impl App {
             alert.hovered = None;
             alert.draw(&self.tasks, now);
         }
-        self.redraw();
+        self.redraw_all();
     }
 
     fn handle_alert(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -910,7 +905,10 @@ impl App {
     }
 
     fn tick(&mut self) {
-        if self.editing && unsafe { GetForegroundWindow() } != self.hwnd {
+        if RELAYOUT_DUE.swap(false, Ordering::Relaxed) {
+            self.reconcile_monitors(true);
+        }
+        if self.editing_hwnd.is_some_and(|hwnd| unsafe { GetForegroundWindow() } != hwnd) {
             self.end_edit();
         }
         self.check_tasks();
@@ -921,18 +919,24 @@ impl App {
             laps[i] = lap.elapsed().as_micros() as u32;
             *lap = Instant::now();
         };
-        self.keep_on_top();
-        self.release_stale_hover();
+        for at in 0..self.windows.len() {
+            self.windows[at].keep_on_top();
+            self.release_stale_hover(at);
+        }
+        self.resume_banner();
         let (time, date) = system::clock();
         let battery = system::battery_cached();
         mark(0, &mut lap);
         let mut changed = (&time, &date, battery) != (&self.time, &self.date, self.battery);
         if let (Some(old), Some(new)) = (self.battery, battery) {
             for e in system::power_events(old, new) {
-                match e {
-                    system::PowerEvent::Full => self.robot.full_battery(true),
-                    system::PowerEvent::Unplugged => self.robot.full_battery(false),
-                    _ => {}
+                let full = match e {
+                    system::PowerEvent::Full => Some(true),
+                    system::PowerEvent::Unplugged => Some(false),
+                    _ => None,
+                };
+                if let Some(full) = full {
+                    self.windows.iter_mut().for_each(|w| w.robot.full_battery(full));
                 }
                 self.show_banner(power_toast(e, new), STATUS_MS * 2);
             }
@@ -943,28 +947,32 @@ impl App {
             self.today = today;
             changed |= self.todo.new_day(today);
             self.health.new_day(today);
-            self.clamp_scroll();
+            self.clamp_scrolls();
         }
-        self.audio_ticks = self.audio_ticks.wrapping_add(1);
-        if self.audio_ticks % 4 == 0 {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks % 4 == 0 {
             self.refresh_audio();
         }
         mark(1, &mut lap);
         self.refresh_music();
         self.refresh_robot();
         mark(2, &mut lap);
-        changed |= self.notch.mode == Mode::Expanded && self.page == Page::Music && self.track.as_ref().is_some_and(|t| t.playing);
-        if self.focus.running() && self.audio_ticks % 2 == 0 {
-            changed |= !self.focus_ring_only();
+        let playing = self.track.as_ref().is_some_and(|t| t.playing);
+        let ring_due = self.focus.running() && self.ticks % 2 == 0;
+        let mut stale = Vec::with_capacity(self.windows.len());
+        for at in 0..self.windows.len() {
+            let ring_moved = ring_due && !self.focus_ring_only(at);
+            let w = &mut self.windows[at];
+            let open = w.notch.mode == Mode::Expanded;
+            stale.push(changed || ring_moved || (open && playing && w.page == Page::Music));
+            let resting = w.notch.is_settled_rest();
+            let page_still = open && !w.animating && w.notch.is_settled();
+            w.rested = if resting || page_still { w.rested.saturating_add(1) } else { 0 };
+            if trim_due(w.rested, if resting { TRIM_TICKS } else { PAGE_TRIM_TICKS }) {
+                self.trim_memory(at);
+            }
         }
-
-        let sample = self.notch.is_settled_rest();
-        let page_still = self.notch.mode == Mode::Expanded && !self.animating && self.notch.is_settled();
-        self.rested = if sample || page_still { self.rested.saturating_add(1) } else { 0 };
-        if trim_due(self.rested, if sample { TRIM_TICKS } else { PAGE_TRIM_TICKS }) {
-            self.trim_memory();
-        }
-        self.check_screen(sample);
+        self.check_screens();
 
         mark(3, &mut lap);
         self.remind();
@@ -979,9 +987,9 @@ impl App {
                 self.show_connection_list(t, ms, false);
             }
         }
-        let current = self.activity.poll(Instant::now(), self.hwnd.0 as isize);
+        let current = self.activity.poll(Instant::now(), self.host.0 as isize);
         self.activity_banner(current);
-        if !self.conn_busy && !self.conn_queue.is_empty() && !self.hidden && self.notch.mode != Mode::Expanded && self.approval.is_none() {
+        if !self.conn_busy && !self.conn_queue.is_empty() && self.has_room() && self.approval.is_none() {
             self.next_connection_banner();
         }
 
@@ -991,87 +999,86 @@ impl App {
             self.last_slow_tick = Some(Instant::now());
             system::log(&format!("slow tick: {} ms (clock+battery {}, audio {}, music+robot {}, screen {}, reminders {}, notifications {} us)", total / 1000, laps[0], laps[1], laps[2], laps[3], laps[4], laps[5]));
         }
-        if changed && !self.animating {
-            self.redraw();
+        for (at, stale) in stale.into_iter().enumerate() {
+            if stale && !self.windows[at].animating {
+                self.redraw(at);
+            }
         }
     }
 
-    fn pause_banner(&mut self) {
-        if self.notch.mode == Mode::Alert
+    fn pause_banner(&mut self, at: usize) {
+        if self.windows[at].in_alert()
             && self.banner.as_ref().is_some_and(|b| b.kind() == notify::BannerKind::Notification)
             && !self.banner_paused
         {
             self.banner_paused = true;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_ALERT);
-                let _ = KillTimer(Some(self.hwnd), T_CONN);
-            }
+            self.stop_banner_timers();
+        }
+    }
+
+    fn stop_banner_timers(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.host), T_ALERT);
+            let _ = KillTimer(Some(self.host), T_CONN);
         }
     }
 
     fn resume_banner(&mut self) {
-        if !self.banner_paused {
+        if !self.banner_paused || self.windows.iter().any(|w| !w.hidden && w.cursor_inside()) {
             return;
         }
         self.banner_paused = false;
-        if self.notch.mode == Mode::Alert {
-            unsafe { SetTimer(Some(self.hwnd), T_ALERT, 3000, None); }
+        if self.in_alert() {
+            unsafe { SetTimer(Some(self.host), T_ALERT, 3000, None); }
             if !self.conn_queue.is_empty() {
                 self.conn_busy = true;
-                unsafe { SetTimer(Some(self.hwnd), T_CONN, 2500, None); }
+                unsafe { SetTimer(Some(self.host), T_CONN, 2500, None); }
             }
+        } else {
+            self.conn_busy = false;
         }
     }
 
-    fn banner_target(&self) -> Option<&str> {
-        self.banner.as_ref().filter(|_| self.notch.mode == Mode::Alert).and_then(|b| b.image.as_deref().or(b.open.as_deref()))
+    fn banner_target(&self, at: usize) -> Option<&str> {
+        self.banner.as_ref().filter(|_| self.windows[at].in_alert()).and_then(|b| b.image.as_deref().or(b.open.as_deref()))
     }
 
     fn show_banner(&mut self, t: Toast, ms: u32) -> bool {
         if self.approval.is_some() && t.choices.is_empty() {
             return false;
         }
-        let lines = if !t.choices.is_empty() {
-            self.renderer.banner_lines(&t.body, self.scale, false, true).clamp(1, 3) as u8
-        } else if t.icon.is_none() && !t.body.is_empty() {
-            self.renderer.banner_lines(&t.body, self.scale, t.image.is_some(), false).min(notch::BANNER_MAX_LINES) as u8
-        } else {
-            0
-        };
-        let opening = self.notch.mode != Mode::Alert;
-        let shown = if t.choices.is_empty() { self.notch.on_alert(lines) } else { self.notch.on_alert_choice(lines) };
-        if self.hidden || !shown {
+        let mut shown = false;
+        for w in &mut self.windows {
+            shown |= w.raise(&t, self.banner.as_ref());
+        }
+        if !shown {
             return false;
-        }
-        if opening {
-            self.renderer.forget_morph("banner");
-        }
-        if t.icon.is_some() && t.choices.is_empty() && t.badge.is_none() {
-            let width = self.renderer.status_banner_width(&t.title, &t.body, &t.rows, self.scale);
-            self.notch.set_alert_width(width);
-        }
-        self.notch.set_alert_rows(t.rows.len() as u8);
-        if !opening
-            && self.banner.as_ref().is_some_and(|b| b.kind() == notify::BannerKind::Notification)
-            && t.kind() == notify::BannerKind::Notification
-        {
-            self.renderer.banner_prev = self.banner.take();
-            self.banner_swap_at = Some(Instant::now());
-            self.renderer.banner_swap = 0.0;
-        } else {
-            self.renderer.banner_prev = None;
-            self.banner_swap_at = None;
-            self.renderer.banner_swap = 1.0;
         }
         self.banner = Some(t);
         self.banner_at = Instant::now();
         if self.banner_paused {
-            unsafe { let _ = KillTimer(Some(self.hwnd), T_ALERT); }
+            unsafe { let _ = KillTimer(Some(self.host), T_ALERT); }
         } else {
-            unsafe { SetTimer(Some(self.hwnd), T_ALERT, ms, None) };
+            unsafe { SetTimer(Some(self.host), T_ALERT, ms, None) };
         }
-        self.kick();
+        self.kick_all();
         true
+    }
+
+    fn restate_banner(&mut self, t: Toast, ms: u32, restate: fn(&mut NotchWin, &Toast)) {
+        for w in self.windows.iter_mut().filter(|w| w.in_alert()) {
+            restate(w, &t);
+        }
+        self.banner = Some(t);
+        unsafe { SetTimer(Some(self.host), T_ALERT, ms, None) };
+        self.kick_all();
+    }
+
+    fn end_alerts(&mut self) {
+        for w in &mut self.windows {
+            w.notch.on_alert_end();
+        }
+        self.kick_all();
     }
 
     fn activity_banner(&mut self, current: Option<activity::LiveActivity>) {
@@ -1083,12 +1090,8 @@ impl App {
                 self.show_activity(activity_toast(&a), ALERT_MS);
             }
         }
-        if changed && !self.animating {
-            if self.sync_bubble() {
-                self.kick();
-            } else {
-                self.redraw();
-            }
+        if changed {
+            self.show_bubble_change();
         }
     }
 
@@ -1097,20 +1100,15 @@ impl App {
             self.wait_for_room(t);
             return;
         }
-        if self.notch.mode == Mode::Alert && self.banner.as_ref().is_some_and(|b| (replaces || b.app == t.app) && b.choices.is_empty()) {
-            let width = if t.badge.is_none() { self.renderer.status_banner_width(&t.title, &t.body, &t.rows, self.scale) } else { 0.0 };
-            self.notch.set_alert_width(width);
-            self.notch.set_alert_status(t.rows.len() as u8);
-            self.banner = Some(t);
-            unsafe { SetTimer(Some(self.hwnd), T_ALERT, ms, None) };
-            self.kick();
+        if self.in_alert() && self.banner.as_ref().is_some_and(|b| (replaces || b.app == t.app) && b.choices.is_empty()) {
+            self.restate_banner(t, ms, NotchWin::restate_list);
         } else if !self.show_banner(t.clone(), ms) {
             self.wait_for_room(t);
         }
     }
 
     fn wait_for_room(&mut self, t: Toast) {
-        if self.hidden {
+        if self.all_hidden() {
             return;
         }
         self.conn_queue.retain(|q| q.app != t.app);
@@ -1120,11 +1118,11 @@ impl App {
     fn next_connection_banner(&mut self) {
         if self.conn_queue.is_empty() {
             self.conn_busy = false;
-            unsafe { let _ = KillTimer(Some(self.hwnd), T_CONN); }
+            unsafe { let _ = KillTimer(Some(self.host), T_CONN); }
             return;
         }
         let t = self.conn_queue.remove(0);
-        let opening = self.notch.mode != Mode::Alert;
+        let opening = !self.in_alert();
         let spacing = if t.icon.is_none() {
             if opening { 4500 } else { NOTE_MS }
         } else {
@@ -1132,34 +1130,29 @@ impl App {
         };
         let alert_ms = if self.conn_queue.is_empty() { ALERT_MS } else { spacing + 1500 };
         if !self.show_banner(t.clone(), alert_ms) {
-            if !self.hidden {
+            if !self.all_hidden() {
                 self.conn_queue.insert(0, t);
             }
             self.conn_busy = false;
-            unsafe { let _ = KillTimer(Some(self.hwnd), T_CONN); }
+            unsafe { let _ = KillTimer(Some(self.host), T_CONN); }
             return;
         }
         self.conn_busy = true;
-        unsafe { SetTimer(Some(self.hwnd), T_CONN, spacing, None) };
+        unsafe { SetTimer(Some(self.host), T_CONN, spacing, None) };
     }
 
     fn show_activity(&mut self, t: Toast, ms: u32) {
         if self.approval.is_some() {
             return;
         }
-        if self.notch.mode != Mode::Alert {
-            let mode = self.notch.mode;
-            let hidden = self.hidden;
+        if !self.in_alert() {
+            let modes: Vec<Mode> = self.windows.iter().map(|w| w.notch.mode).collect();
             let shown = self.show_banner(t, ms);
             if ACTIVITY_SHOWN.swap(shown, Ordering::Relaxed) != shown {
-                system::log(&format!("live activity banner {}: notch mode {mode:?}, hidden {hidden}", if shown { "shown" } else { "refused" }));
+                system::log(&format!("live activity banner {}: notch modes {modes:?}", if shown { "shown" } else { "refused" }));
             }
         } else if self.banner.as_ref().is_some_and(|b| (b.app == t.app || (is_activity_app(&b.app) && is_activity_app(&t.app))) && b.icon.is_some() && b.choices.is_empty()) {
-            let width = self.renderer.status_banner_width(&t.title, &t.body, &t.rows, self.scale);
-            self.notch.set_alert_width(width);
-            self.banner = Some(t);
-            unsafe { SetTimer(Some(self.hwnd), T_ALERT, ms, None) };
-            self.kick();
+            self.restate_banner(t, ms, NotchWin::fit_banner_width);
         }
     }
 
@@ -1186,9 +1179,8 @@ impl App {
     fn finish_approval(&mut self, answer: approve::Answer) {
         let Some(p) = self.approval.take() else { return };
         p.answer(answer);
-        unsafe { let _ = KillTimer(Some(self.hwnd), T_ALERT); }
-        self.notch.on_alert_end();
-        self.kick();
+        unsafe { let _ = KillTimer(Some(self.host), T_ALERT); }
+        self.end_alerts();
         self.approve_next();
     }
 
@@ -1211,13 +1203,21 @@ impl App {
         }
         if let Some(done) = self.focus.tick(Instant::now()) {
             if self.show_banner(focus_toast(done), ALERT_MS) {
-                self.page = Page::Focus;
+                self.turn_alerting_to(Page::Focus);
             }
         }
     }
 
+    fn turn_alerting_to(&mut self, page: Page) {
+        let turned: Vec<HWND> = self.windows.iter().filter(|w| w.in_alert() && w.page != page).map(|w| w.hwnd).collect();
+        self.leave_editing(&turned);
+        for w in self.windows.iter_mut().filter(|w| w.in_alert()) {
+            w.page = page;
+        }
+    }
+
     fn remind(&mut self) {
-        if self.notch.mode == Mode::Alert {
+        if self.in_alert() {
             return;
         }
         let now = system::now_stamp();
@@ -1236,10 +1236,7 @@ impl App {
             }
             self.todo.mark(i, ring);
             if render::page_shown(Page::Todo) {
-                if self.page != Page::Todo {
-                    self.cancel_task_edit();
-                }
-                self.page = Page::Todo;
+                self.turn_alerting_to(Page::Todo);
             }
             return;
         }
@@ -1256,49 +1253,39 @@ impl App {
                 health::Ring::GoalReached => {
                     let toast = status_toast(tr("Uống nước", "Water"), fill(tr("Đạt mục tiêu {0} L hôm nay", "Goal of {0} L reached today"), &[&format!("{:.1}", goal as f32 / 1000.0)]), "", Some(1.0), render::ICON_DROP);
                     if self.show_banner(toast, ALERT_MS) && render::page_shown(Page::Health) {
-                        self.page = Page::Health;
+                        self.turn_alerting_to(Page::Health);
                     }
                 }
             }
         }
-        if !self.animating {
-            if ringed && self.sync_bubble() {
-                self.kick();
-            } else if ringed || (self.notch.mode == Mode::Expanded && self.page == Page::Health) {
-                self.redraw();
+        if ringed {
+            self.show_bubble_change();
+            return;
+        }
+        for at in 0..self.windows.len() {
+            let w = &self.windows[at];
+            if !w.animating && w.active_page == Some(Page::Health) {
+                self.redraw(at);
             }
         }
     }
 
-    fn cal_view(&mut self, now: u64) -> calendar::CalView {
-        let date = (now / 10_000) as u32;
-        let today = ((date / 10_000) as i32, date / 100 % 100, date % 100);
-        if self.cal_year == 0 {
-            (self.cal_year, self.cal_month, self.cal_sel) = today;
-        }
-        if self.page == Page::Calendar && self.cal_zone_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
-            self.cal_zone = calendar::lunar_zone(&calendar::region());
-            self.cal_zone_at = Some(Instant::now());
-        }
-        calendar::CalView { year: self.cal_year, month: self.cal_month, sel: self.cal_sel, today, zone: self.cal_zone, lunar_on: self.cal_lunar && self.cal_zone.is_some() }
-    }
-
-    fn scroll(&self) -> usize {
-        match self.page {
-            Page::Notify => self.note_scroll,
-            Page::Task => self.task_scroll,
-            Page::LocalSend => self.renderer.localsend.button_mask(),
-            _ => self.todo_scroll,
+    fn scroll(&self, at: usize) -> usize {
+        match self.windows[at].page {
+            Page::Notify => self.windows[at].note_scroll,
+            Page::Task => self.windows[at].task_scroll,
+            Page::LocalSend => self.windows[at].renderer.localsend.button_mask(),
+            _ => self.windows[at].todo_scroll,
         }
     }
 
-    fn rows(&self) -> usize {
-        match self.page {
+    fn rows(&self, at: usize) -> usize {
+        match self.windows[at].page {
             Page::Todo => self.todo.items.len(),
             Page::Task => self.tasks.items.len(),
             Page::Notify => self.notes.len(),
             Page::Weather => usize::from(self.wx.now.is_some()),
-            Page::LocalSend => self.renderer.localsend.devices.len(),
+            Page::LocalSend => self.windows[at].renderer.localsend.devices.len(),
             _ => 0,
         }
     }
@@ -1307,33 +1294,25 @@ impl App {
         self.notifications.request_refresh(NOTES_MAX, system::utc_offset_min());
     }
 
-    fn hit(&self, x: f32, y: f32) -> Option<Button> {
-        render::hit_button(self.win.2 as f32 / 2.0, self.scale, x, y, self.track.as_ref(), self.page, self.rows(), self.scroll(), self.settings_open, self.lyrics_wide())
+    fn hit(&self, at: usize, x: f32, y: f32) -> Option<Button> {
+        let w = &self.windows[at];
+        render::hit_button(w.win.2 as f32 / 2.0, w.scale, x, y, self.track.as_ref(), w.page, self.rows(at), self.scroll(at), w.settings_open, w.lyrics_wide(), w.renderer.nav_open)
     }
 
-    fn lyrics_wide(&self) -> bool {
-        self.lyrics_open && self.page == Page::Music && self.notch.mode == Mode::Expanded
-    }
-
-    fn cancel_seek(&mut self) {
-        if self.seek_drag.take().is_some() {
-            unsafe { if GetCapture() == self.hwnd { let _ = ReleaseCapture(); } }
+    fn update_seek(&mut self, at: usize, x: f32) {
+        let w = &mut self.windows[at];
+        let wide = w.lyrics_wide();
+        if let Some(drag) = &mut w.seek_drag {
+            drag.update(w.win.2 as f32 / 2.0, w.scale, x, wide);
         }
+        self.redraw(at);
     }
 
-    fn update_seek(&mut self, x: f32) {
-        let wide = self.lyrics_wide();
-        if let Some(drag) = &mut self.seek_drag {
-            drag.update(self.win.2 as f32 / 2.0, self.scale, x, wide);
-        }
-        self.redraw();
-    }
-
-    fn click(&mut self, x: f32, y: f32) {
-        if self.notch.mode != Mode::Expanded {
+    fn click(&mut self, at: usize, x: f32, y: f32) {
+        if self.windows[at].notch.mode != Mode::Expanded {
             return;
         }
-        let Some(button) = self.hit(x, y) else { return };
+        let Some(button) = self.hit(at, x, y) else { return };
         match button {
             Button::Previous => self.music.send(music::Cmd::Previous),
             Button::PlayPause => self.music.send(music::Cmd::PlayPause),
@@ -1342,61 +1321,57 @@ impl App {
             Button::Repeat => if let Some(t) = self.music.snapshot() { self.music.send(music::Cmd::Repeat(t.repeat.next())) },
             Button::Seek => return,
             Button::Lyrics => {
-                self.lyrics_open = !self.lyrics_open;
-                self.kick();
+                self.windows[at].lyrics_open = !self.windows[at].lyrics_open;
+                self.kick(at);
             }
             Button::UsageTab(i) => {
-                (self.usage_tab, self.usage_tab_chosen) = (i, true);
-                self.renderer.usage_tab = i;
-                self.kick();
+                (self.windows[at].renderer.usage_tab, self.windows[at].usage_tab_chosen) = (i, true);
+                self.kick(at);
             }
-            Button::Dots => self.set_nav(true),
+            Button::Dots => self.set_nav(at, true),
             Button::GoPage(target) => {
-                self.cancel_task_edit();
-                self.end_edit();
-                if target != self.page {
-                    let from = PAGES.iter().position(|p| *p == self.page).unwrap_or(0);
+                self.leave_editing(&[self.windows[at].hwnd]);
+                if target != self.windows[at].page {
+                    let from = PAGES.iter().position(|p| *p == self.windows[at].page).unwrap_or(0);
                     let to = PAGES.iter().position(|p| *p == target).unwrap_or(0);
-                    self.change_page(target, if to > from { 1 } else { -1 });
-                    self.settings_open = None;
+                    self.windows[at].change_page(target, if to > from { 1 } else { -1 });
+                    self.windows[at].settings_open = None;
                 }
-                self.kick();
+                self.kick(at);
             }
             Button::PagePrev | Button::PageNext => {
-                self.cancel_task_edit();
-                self.end_edit();
+                self.leave_editing(&[self.windows[at].hwnd]);
                 let dir = if button == Button::PageNext { 1 } else { -1 };
-                let mut i = PAGES.iter().position(|p| *p == self.page).unwrap_or(0) as i32;
+                let mut i = PAGES.iter().position(|p| *p == self.windows[at].page).unwrap_or(0) as i32;
                 let next = loop {
                     i = (i + dir).rem_euclid(PAGES.len() as i32);
                     if render::page_shown(PAGES[i as usize]) {
                         break PAGES[i as usize];
                     }
                 };
-                self.change_page(next, dir);
-                self.settings_open = None;
-                self.kick();
+                self.windows[at].change_page(next, dir);
+                self.windows[at].settings_open = None;
+                self.kick(at);
             }
-            Button::ListInput => self.begin_edit(),
+            Button::ListInput => self.begin_edit(at),
             Button::ListClear => {
-                if self.page == Page::Weather || self.edit_item.is_none() {
-                    self.draft_mut().clear();
+                if self.windows[at].page == Page::Weather || self.row_edit(at).is_none() {
+                    self.draft_mut(at).clear();
                 }
-                self.begin_edit();
+                self.begin_edit(at);
             }
             Button::ListEdit(i) => {
-                self.draft = self.todo.edit_text(i, self.today);
-                self.edit_item = Some(i);
-                self.begin_edit();
+                let text = self.todo.edit_text(i, self.today);
+                self.begin_row_edit(at, i, text);
             }
             Button::ListToggle(i) => {
-                self.cancel_task_edit();
+                self.cancel_row_edit();
                 self.todo.toggle(i, self.today);
             }
             Button::ListDelete(i) => {
-                self.cancel_task_edit();
+                self.cancel_row_edit();
                 self.todo.remove(i);
-                self.clamp_scroll();
+                self.clamp_scrolls();
             }
             Button::CityOff => {
                 self.weather.clear();
@@ -1410,21 +1385,21 @@ impl App {
             }
             Button::SunToggle => {
                 self.sun_view = !self.sun_view;
-                self.page_since = Instant::now();
+                self.windows[at].page_since = Instant::now();
                 system::save_settings(self.settings());
             }
             Button::CalPrev | Button::CalNext => {
                 let delta = if button == Button::CalNext { 1 } else { -1 };
-                (self.cal_year, self.cal_month) = calendar::shift_month(self.cal_year, self.cal_month, delta);
+                (self.windows[at].cal_year, self.windows[at].cal_month) = calendar::shift_month(self.windows[at].cal_year, self.windows[at].cal_month, delta);
                 let date = system::today();
                 let (ty, tm, td) = ((date / 10_000) as i32, date / 100 % 100, date % 100);
-                self.cal_sel = if (ty, tm) == (self.cal_year, self.cal_month) { td } else { 1 };
+                self.windows[at].cal_sel = if (ty, tm) == (self.windows[at].cal_year, self.windows[at].cal_month) { td } else { 1 };
             }
             Button::CalCell(i) => {
-                let (cy, cm, cd, _) = calendar::cell_date(self.cal_year, self.cal_month, i);
-                (self.cal_year, self.cal_month, self.cal_sel) = (cy, cm, cd);
+                let (cy, cm, cd, _) = calendar::cell_date(self.windows[at].cal_year, self.windows[at].cal_month, i);
+                (self.windows[at].cal_year, self.windows[at].cal_month, self.windows[at].cal_sel) = (cy, cm, cd);
             }
-            Button::CalMode(on) if self.cal_zone.is_some() => self.cal_lunar = on,
+            Button::CalMode(on) if self.windows[at].cal_zone.is_some() => self.windows[at].cal_lunar = on,
             Button::CalMode(_) => {}
             Button::NoteOpen(i) => {
                 if let Some(target) = self.notes.get(i).and_then(|n| n.open.as_deref()) {
@@ -1435,7 +1410,7 @@ impl App {
                 self.notifications.clear(NOTES_MAX, system::utc_offset_min());
                 system::save_settings(self.settings());
             }
-            Button::Gear(card) => self.settings_open = if self.settings_open == Some(card) { None } else { Some(card) },
+            Button::Gear(card) => self.windows[at].settings_open = if self.windows[at].settings_open == Some(card) { None } else { Some(card) },
             Button::RemindStep(dir) => self.todo.step_remind(dir, system::now_stamp()),
             Button::Drink => {
                 self.health.drink(todo::minutes(system::now_stamp()));
@@ -1460,42 +1435,48 @@ impl App {
                 self.tasks.enabled = !self.tasks.enabled;
                 self.tasks.save();
             }
-            Button::TaskEdit => self.settings_open = Some(Card::TaskEdit),
+            Button::TaskEdit => self.windows[at].settings_open = Some(Card::TaskEdit),
             Button::TaskRow(i) => {
-                self.task_sel = Some(i);
-                self.settings_open = Some(Card::TaskEdit);
+                self.windows[at].task_sel = Some(i);
+                self.windows[at].settings_open = Some(Card::TaskEdit);
             }
             Button::TaskBack => {
-                self.settings_open = None;
-                self.edit_item = None;
-                self.draft.clear();
-                self.end_edit();
+                self.windows[at].settings_open = None;
+                if !self.edited_elsewhere(at) {
+                    self.edit_item = None;
+                    self.draft.clear();
+                    self.end_edit();
+                }
             }
             Button::TaskPick(i) => {
-                self.task_sel = Some(i);
-                self.settings_open = Some(Card::TaskEdit);
-                self.cancel_task_edit();
+                self.windows[at].task_sel = Some(i);
+                self.windows[at].settings_open = Some(Card::TaskEdit);
+                if self.row_edit(at).is_some() {
+                    self.cancel_row_edit();
+                }
             }
             Button::TaskName => {
-                if let Some(i) = render::picked(self.task_sel, self.tasks.items.len()) {
-                    self.draft = self.tasks.items[i].title.clone();
-                    self.edit_item = Some(i);
-                    self.begin_edit();
+                if let Some(i) = render::picked(self.windows[at].task_sel, self.tasks.items.len()) {
+                    let title = self.tasks.items[i].title.clone();
+                    self.begin_row_edit(at, i, title);
                 }
             }
             Button::TaskDelete => {
-                if let Some(i) = render::picked(self.task_sel, self.tasks.items.len()) {
+                if let Some(i) = render::picked(self.windows[at].task_sel, self.tasks.items.len()) {
                     self.tasks.remove(i);
                     task_alert::forget(&mut self.task_pending, i);
                     if let Some(alert) = &mut self.task_alert {
                         task_alert::forget(&mut alert.shown, i);
                     }
-                    self.task_sel = None;
-                    self.cancel_task_edit();
-                    self.clamp_scroll();
+                    self.windows.iter_mut().for_each(|w| w.forget_task(i));
+                    self.cancel_row_edit();
+                    self.clamp_scrolls();
                 }
             }
-            Button::LsPick => self.localsend.pick_files_async(),
+            Button::LsPick => {
+                self.picker_from = Some(self.windows[at].hwnd);
+                self.localsend.pick_files_async();
+            }
             Button::LsPaste => {
                 if let Some(txt) = localsend::read_clipboard_text() {
                     self.localsend.queue_text(txt);
@@ -1514,30 +1495,30 @@ impl App {
                 ShellExecuteW(None, w!("open"), w!("https://play.google.com/store/apps/details?id=org.localsend.localsend_app"), None, None, SW_SHOWNORMAL);
             },
             Button::TaskDueOpen => {
-                if let Some(i) = render::picked(self.task_sel, self.tasks.items.len()) {
+                if let Some(i) = render::picked(self.windows[at].task_sel, self.tasks.items.len()) {
                     let date = task::date_of(self.tasks.items[i].due);
-                    self.task_pick = ((date / 10_000) as i32, date / 100 % 100);
-                    self.settings_open = Some(Card::TaskDate);
+                    self.windows[at].task_pick = ((date / 10_000) as i32, date / 100 % 100);
+                    self.windows[at].settings_open = Some(Card::TaskDate);
                 }
             }
             Button::TaskPickMonth(dir) => {
-                let (y, m) = calendar::shift_month(self.task_pick.0, self.task_pick.1, dir);
+                let (y, m) = calendar::shift_month(self.windows[at].task_pick.0, self.windows[at].task_pick.1, dir);
                 if y * 12 + m as i32 >= (self.today / 10_000) as i32 * 12 + (self.today / 100 % 100) as i32 {
-                    self.task_pick = (y, m);
+                    self.windows[at].task_pick = (y, m);
                 }
             }
             Button::TaskPickDay(c) => {
-                let (y, m, d, _) = calendar::cell_date(self.task_pick.0, self.task_pick.1, c);
-                if let Some(i) = render::picked(self.task_sel, self.tasks.items.len()) {
+                let (y, m, d, _) = calendar::cell_date(self.windows[at].task_pick.0, self.windows[at].task_pick.1, c);
+                if let Some(i) = render::picked(self.windows[at].task_sel, self.tasks.items.len()) {
                     if task::set_due_date(&mut self.tasks.items[i], y as u32 * 10_000 + m * 100 + d, self.today) {
                         self.tasks.save();
-                        self.settings_open = Some(Card::TaskEdit);
+                        self.windows[at].settings_open = Some(Card::TaskEdit);
                     }
                 }
             }
-            Button::TaskPickClose => self.settings_open = Some(Card::TaskEdit),
+            Button::TaskPickClose => self.windows[at].settings_open = Some(Card::TaskEdit),
             Button::TaskRepeat(_) | Button::TaskHour(_) | Button::TaskSlot(_) | Button::TaskSnooze(_) => {
-                if let Some(i) = render::picked(self.task_sel, self.tasks.items.len()) {
+                if let Some(i) = render::picked(self.windows[at].task_sel, self.tasks.items.len()) {
                     let today = self.today;
                     let t = &mut self.tasks.items[i];
                     match button {
@@ -1551,22 +1532,53 @@ impl App {
                 }
             }
         }
-        self.hovered_button = self.hit(x, y);
-        self.redraw();
+        self.windows[at].hovered_button = self.hit(at, x, y);
+        if self.windows[at].animating {
+            self.redraw(at);
+        }
+        self.redraw_resting();
     }
 
-    fn cancel_task_edit(&mut self) {
+    fn edits(&self, at: usize) -> bool {
+        self.editing_hwnd == Some(self.windows[at].hwnd)
+    }
+
+    fn row_edit(&self, at: usize) -> Option<usize> {
+        self.edit_item.filter(|e| e.owner == self.windows[at].hwnd).map(|e| e.row)
+    }
+
+    fn edited_elsewhere(&self, at: usize) -> bool {
+        let here = self.windows[at].hwnd;
+        self.editing_hwnd.or(self.edit_item.map(|e| e.owner)).is_some_and(|hwnd| hwnd != here)
+    }
+
+    fn cancel_row_edit(&mut self) {
         if self.edit_item.take().is_some() {
             self.draft.clear();
         }
     }
 
-    fn draft_mut(&mut self) -> &mut String {
-        if self.page == Page::Weather { &mut self.city_draft } else { &mut self.draft }
+    fn leave_editing(&mut self, windows: &[HWND]) {
+        if self.edit_item.is_some_and(|e| windows.contains(&e.owner)) {
+            self.cancel_row_edit();
+        }
+        if self.editing_hwnd.is_some_and(|hwnd| windows.contains(&hwnd)) {
+            self.end_edit();
+        }
     }
 
-    fn submit(&mut self) {
-        if self.page == Page::Weather {
+    fn begin_row_edit(&mut self, at: usize, row: usize, text: String) {
+        self.draft = text;
+        self.edit_item = Some(RowEdit { owner: self.windows[at].hwnd, row });
+        self.begin_edit(at);
+    }
+
+    fn draft_mut(&mut self, at: usize) -> &mut String {
+        if self.windows[at].page == Page::Weather { &mut self.city_draft } else { &mut self.draft }
+    }
+
+    fn submit(&mut self, at: usize) {
+        if self.windows[at].page == Page::Weather {
             if !self.city_draft.trim().is_empty() {
                 self.weather.find(&self.city_draft);
                 self.wx = self.weather.snapshot();
@@ -1575,136 +1587,161 @@ impl App {
             return;
         }
         let now = system::now_stamp();
-        if self.page == Page::Task {
-            let saved = match self.edit_item {
+        if self.windows[at].page == Page::Task {
+            let saved = match self.row_edit(at) {
                 Some(i) => self.tasks.rename(i, &self.draft),
-                None => self.tasks.add(&self.draft, now).map(|i| self.task_sel = Some(i)).is_some(),
+                None => self.tasks.add(&self.draft, now).map(|i| self.windows[at].task_sel = Some(i)).is_some(),
             };
             if saved {
                 self.edit_item = None;
                 self.draft.clear();
-                self.clamp_scroll();
+                self.clamp_scrolls();
             }
             return;
         }
-        let saved = match self.edit_item {
+        let saved = match self.row_edit(at) {
             Some(i) => self.todo.update(i, &self.draft, now),
             None => self.todo.add(&self.draft, now),
         };
         if saved {
             if self.edit_item.take().is_none() {
-                self.todo_scroll = 0;
+                self.windows[at].todo_scroll = 0;
             }
             self.draft.clear();
-            self.clamp_scroll();
+            self.clamp_scrolls();
         }
     }
 
-    fn clamp_scroll(&mut self) {
-        self.todo_scroll = self.todo_scroll.min(self.todo.items.len().saturating_sub(LIST_ROWS));
-        self.task_scroll = self.task_scroll.min(self.tasks.items.len().saturating_sub(LIST_ROWS));
-        self.note_scroll = self.note_scroll.min(self.notes.len().saturating_sub(NOTE_ROWS));
+    fn clamp_scrolls(&mut self) {
+        let last = |rows: usize, shown: usize| rows.saturating_sub(shown);
+        for w in &mut self.windows {
+            w.todo_scroll = w.todo_scroll.min(last(self.todo.items.len(), LIST_ROWS));
+            w.task_scroll = w.task_scroll.min(last(self.tasks.items.len(), LIST_ROWS));
+            w.note_scroll = w.note_scroll.min(last(self.notes.len(), NOTE_ROWS));
+        }
     }
 
-    fn begin_edit(&mut self) {
-        if self.editing {
+    fn begin_edit(&mut self, at: usize) {
+        if self.edits(at) {
             return;
         }
-        unsafe {
-            self.prev_foreground = GetForegroundWindow();
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.hwnd));
-            SetTimer(Some(self.hwnd), T_CARET, CARET_MS, None);
+        let hwnd = self.windows[at].hwnd;
+        if self.edit_item.is_some_and(|e| e.owner != hwnd) {
+            self.cancel_row_edit();
         }
-        self.editing = true;
+        match self.editing_hwnd.take() {
+            Some(other) => self.stop_typing(other),
+            None => self.prev_foreground = unsafe { GetForegroundWindow() },
+        }
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+            SetTimer(Some(hwnd), T_CARET, CARET_MS, None);
+        }
+        self.editing_hwnd = Some(hwnd);
         self.caret = true;
     }
 
-    fn end_edit(&mut self) {
-        if !self.editing {
-            return;
-        }
-        self.editing = false;
+    fn stop_typing(&mut self, hwnd: HWND) {
+        self.high_surrogate = None;
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_CARET);
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
-            let prev = self.prev_foreground;
-            if !prev.is_invalid() && prev != self.hwnd && IsWindow(Some(prev)).as_bool() && GetForegroundWindow() == self.hwnd {
-                let _ = SetForegroundWindow(prev);
-            }
+            let _ = KillTimer(Some(hwnd), T_CARET);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
         }
-        self.prev_foreground = HWND::default();
-        if !self.tracking && !self.cursor_inside() {
-            self.notch.on_leave();
-            self.kick();
+        if let Some(at) = self.window_at(hwnd) {
+            let w = &mut self.windows[at];
+            if !w.tracking && !w.cursor_inside() {
+                w.notch.on_leave();
+                self.kick(at);
+            }
         }
     }
 
-    fn type_char(&mut self, unit: u16) {
+    fn end_edit(&mut self) {
+        let Some(hwnd) = self.editing_hwnd.take() else { return };
+        let prev = std::mem::take(&mut self.prev_foreground);
+        self.stop_typing(hwnd);
+        unsafe {
+            if !prev.is_invalid() && prev != hwnd && IsWindow(Some(prev)).as_bool() && GetForegroundWindow() == hwnd {
+                let _ = SetForegroundWindow(prev);
+            }
+        }
+    }
+
+    fn type_char(&mut self, at: usize, unit: u16) {
         match unit {
-            0x0D => self.submit(),
+            0x0D => self.submit(at),
             0x1B => {
-                self.draft_mut().clear();
+                self.draft_mut(at).clear();
                 self.edit_item = None;
                 self.end_edit();
             }
             0x08 => {
-                self.draft_mut().pop();
+                self.draft_mut(at).pop();
             }
             0xD800..=0xDBFF => self.high_surrogate = Some(unit),
             0xDC00..=0xDFFF => {
                 if let Some(high) = self.high_surrogate.take() {
                     if let Some(c) = char::decode_utf16([high, unit]).next().and_then(|r| r.ok()) {
-                        self.push_char(c);
+                        self.push_char(at, c);
                     }
                 }
             }
             u if u >= 0x20 => {
                 if let Some(c) = char::from_u32(u as u32) {
-                    self.push_char(c);
+                    self.push_char(at, c);
                 }
             }
             _ => {}
         }
         self.caret = true;
-        self.redraw();
+        self.redraw(at);
+        self.redraw_resting();
     }
 
-    fn push_char(&mut self, c: char) {
-        let draft = self.draft_mut();
+    fn push_char(&mut self, at: usize, c: char) {
+        let draft = self.draft_mut(at);
         if draft.chars().count() < todo::MAX_LEN {
             draft.push(c);
         }
     }
 
-    fn set_hidden(&mut self, hide: bool) {
-        if self.hidden != hide {
-            self.hidden = hide;
-            self.notch.set_hidden(hide);
-            let fg = unsafe { GetForegroundWindow() };
-            system::log(&if hide { format!("hidden, foreground {}", screen::class_name(fg)) } else { "shown again".to_string() });
-            if hide {
-                self.cancel_seek();
-                self.end_edit();
-                self.hover_in = false;
-                self.tracking = false;
-                self.hovered_button = None;
-                self.page_anim = None;
-                unsafe { let _ = KillTimer(Some(self.hwnd), T_DWELL); }
-            } else {
-                unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
-            }
-            self.kick();
+    fn set_hidden(&mut self, at: usize, hide: bool, by: Option<HWND>) {
+        let w = &mut self.windows[at];
+        if w.hidden == hide {
+            return;
         }
+        w.hidden = hide;
+        w.notch.set_hidden(hide);
+        let by = screen::class_name(by.unwrap_or_else(|| unsafe { GetForegroundWindow() }));
+        system::log(&if hide { format!("hidden at {},{} by {by}", w.monitor.left, w.monitor.top) } else { format!("shown again at {},{}", w.monitor.left, w.monitor.top) });
+        if hide {
+            w.cancel_seek();
+            w.hover_in = false;
+            w.tracking = false;
+            w.hovered_button = None;
+            w.page_anim = None;
+            w.stop_dwell();
+            let hwnd = w.hwnd;
+            if self.editing_hwnd == Some(hwnd) {
+                self.end_edit();
+            }
+        } else {
+            unsafe { let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE); }
+            if let Some(t) = self.banner.as_ref().filter(|_| self.approval.is_some()) {
+                w.raise(t, None);
+            }
+        }
+        self.kick(at);
     }
 
     fn tray(&self, msg: NOTIFY_ICON_MESSAGE) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
+            hWnd: self.host,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY,
@@ -1727,49 +1764,76 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &text(tr("Thoát", "Quit")));
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, self.hwnd, None).0 as usize;
+            let _ = SetForegroundWindow(self.host);
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, self.host, None).0 as usize;
             let _ = DestroyMenu(menu);
             match cmd {
                 MENU_SETTINGS => self.open_settings(),
                 MENU_ABOUT => {
                     let body = windows::core::HSTRING::from(format!("{}\n\n{}", about_text(env!("CARGO_PKG_VERSION")), tr("Mở trang GitHub?", "Open the GitHub page?")));
                     let title = windows::core::HSTRING::from(tr("Giới thiệu PUW Notch", "About PUW Notch"));
-                    if MessageBoxW(Some(self.hwnd), &body, &title, MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                    if MessageBoxW(Some(self.host), &body, &title, MB_YESNO | MB_ICONINFORMATION) == IDYES {
                         self.apply_setting(settings_win::Action::OpenRepo);
                     }
                 }
-                MENU_QUIT => { let _ = DestroyWindow(self.hwnd); }
-                _ => self.kick(),
+                MENU_QUIT => { let _ = DestroyWindow(self.host); }
+                _ => self.kick_all(),
             }
         }
+    }
+
+    fn change_look(&mut self, change: impl FnOnce(&mut Look)) {
+        change(&mut self.look);
+        self.apply_look();
+        system::save_settings(self.settings());
+        self.kick_all();
+    }
+
+    fn rest_anew(&mut self) {
+        for w in &mut self.windows {
+            w.rested = 0;
+            w.bump_liquid_poll();
+        }
+    }
+
+    fn preview_slider(&mut self, kind: settings_win::SliderKind, value: u8) -> settings_win::Action {
+        let action = match kind {
+            settings_win::SliderKind::Tint => {
+                self.look.glass_tint = value;
+                settings_win::Action::GlassTint(value)
+            }
+            settings_win::SliderKind::Blur => {
+                self.look.glass_blur = value;
+                settings_win::Action::GlassBlur(value)
+            }
+        };
+        self.apply_look();
+        self.kick_all();
+        action
     }
 
     fn apply_setting(&mut self, action: settings_win::Action) {
         use settings_win::Action;
         match action {
             Action::Minimal => {
-                let on = !self.notch.minimal;
-                self.notch.set_minimal(on);
+                self.minimal = !self.minimal;
+                for w in &mut self.windows {
+                    w.notch.set_minimal(self.minimal);
+                }
                 system::save_settings(self.settings());
-                self.kick();
+                self.kick_all();
             }
-            Action::NotchStyle(style) => {
-                self.style = style;
-                self.renderer.style = style;
-                system::save_settings(self.settings());
-                self.kick();
-            }
+            Action::NotchStyle(style) => self.change_look(|look| look.style = style),
             Action::Page(page) => {
                 let mask = settings_win::toggled_pages(render::pages_on(), page);
                 if mask == render::pages_on() {
                     return;
                 }
                 render::set_pages_on(mask);
-                if !render::page_shown(self.page) {
-                    self.page = PAGES.into_iter().find(|p| render::page_shown(*p)).unwrap_or(Page::Music);
-                    self.page_since = Instant::now();
-                    self.settings_open = None;
+                for w in self.windows.iter_mut().filter(|w| !render::page_shown(w.page)) {
+                    w.page = notch_win::first_page();
+                    w.page_since = Instant::now();
+                    w.settings_open = None;
                 }
                 if !render::page_shown(Page::Focus) {
                     self.focus = Focus::default();
@@ -1785,26 +1849,20 @@ impl App {
                 }
                 self.refresh_music();
                 system::save_settings(self.settings());
-                self.kick();
+                self.kick_all();
             }
             Action::Activity => {
                 self.activity.enabled = !self.activity.enabled;
                 system::save_settings(self.settings());
-                self.kick();
+                self.kick_all();
             }
             Action::Glass => {
-                self.renderer.glass = !self.renderer.glass;
-                self.rested = 0;
-                self.bump_liquid_poll();
-                system::save_settings(self.settings());
-                self.kick();
+                self.rest_anew();
+                self.change_look(|look| look.glass = !look.glass);
             }
             Action::GlassStyle(gs) => {
-                self.renderer.glass_style = gs;
-                self.rested = 0;
-                self.bump_liquid_poll();
-                system::save_settings(self.settings());
-                self.kick();
+                self.rest_anew();
+                self.change_look(|look| look.glass_style = gs);
             }
             Action::Connect(hook) => {
                 self.hook_error = match hooks::Env::real() {
@@ -1812,23 +1870,11 @@ impl App {
                     None => Some(tr("Không tìm thấy thư mục người dùng", "The user folder was not found").to_string()),
                 }
                 .map(|e| format!("{}: {e}", hooks::app_name(hook)));
-                self.kick();
+                self.kick_all();
             }
-            Action::Theme(theme) => {
-                self.renderer.theme = theme;
-                system::save_settings(self.settings());
-                self.kick();
-            }
-            Action::GlassTint(tint) => {
-                self.renderer.glass_tint = tint.min(100);
-                system::save_settings(self.settings());
-                self.kick();
-            }
-            Action::GlassBlur(blur) => {
-                self.renderer.glass_blur = blur.min(100);
-                system::save_settings(self.settings());
-                self.kick();
-            }
+            Action::Theme(theme) => self.change_look(|look| look.theme = theme),
+            Action::GlassTint(tint) => self.change_look(|look| look.glass_tint = tint.min(100)),
+            Action::GlassBlur(blur) => self.change_look(|look| look.glass_blur = blur.min(100)),
             Action::Approve => {
                 self.approve.set_enabled(!self.approve.is_enabled());
                 if self.approve.is_enabled() {
@@ -1840,16 +1886,17 @@ impl App {
                 self.finish_approval(approve::Answer::Ask);
             }
             Action::Autostart => {
-                let target = self.hwnd.0 as isize;
+                let target = self.host.0 as isize;
                 system::set_autostart(!system::autostart_enabled(), move || unsafe {
                     let _ = PostMessageW(Some(HWND(target as _)), WM_AUTOSTART_DONE, WPARAM(0), LPARAM(0));
                 });
             }
             Action::MonitorPrimary => self.choose_monitor(monitor::Choice::Primary),
+            Action::MonitorAll => self.choose_monitor(monitor::Choice::All),
             Action::Monitor(index) => {
                 let listed = self.settings_win.as_ref().and_then(|win| win.model.monitors.get(index)).map(|m| m.id.clone());
                 if let Some(id) = listed.or_else(|| self.monitors.get(index).map(|m| m.id.clone())).filter(|id| !id.is_empty()) {
-                    self.choose_monitor(monitor::Choice::Id(id));
+                    self.choose_monitor(monitor::toggled(&self.monitor_choice, &id));
                 }
             }
             Action::Robot => {
@@ -1865,7 +1912,7 @@ impl App {
                 i18n::set_lang(lang);
                 system::save_settings(self.settings());
                 (self.time, self.date) = system::clock();
-                self.redraw();
+                self.redraw_all();
             }
             Action::OpenRepo => unsafe {
                 let url = windows::core::HSTRING::from(REPO_URL);
@@ -1876,7 +1923,7 @@ impl App {
                 ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL);
             },
             Action::Quit => unsafe {
-                let _ = DestroyWindow(self.hwnd);
+                let _ = DestroyWindow(self.host);
             },
             Action::Go(_) | Action::Close | Action::LangMenu => {}
         }
@@ -1884,15 +1931,15 @@ impl App {
 
     fn settings_model(&self) -> settings_win::Model {
         settings_win::Model {
-            minimal: self.notch.minimal,
+            minimal: self.minimal,
             robot: self.robot_on,
-            glass: self.renderer.glass,
-            glass_style: self.renderer.glass_style,
-            theme: self.renderer.theme,
-            glass_tint: self.renderer.glass_tint,
-            glass_blur: self.renderer.glass_blur,
-            glass_alpha: render::glass_alpha(self.renderer.light(), self.renderer.glass_tint),
-            style: self.style,
+            glass: self.look.glass,
+            glass_style: self.look.glass_style,
+            theme: self.look.theme,
+            glass_tint: self.look.glass_tint,
+            glass_blur: self.look.glass_blur,
+            glass_alpha: render::glass_alpha(self.look.light(), self.look.glass_tint),
+            style: self.look.style,
             pages: render::pages_on(),
             approve: self.approve.is_enabled(),
             volume_keys: status::taking_volume_keys(),
@@ -1903,12 +1950,13 @@ impl App {
             hook_error: self.hook_error.clone(),
             monitor: self.monitor_choice.clone(),
             monitors: self.monitors.iter().map(|m| settings_win::MonitorItem { id: m.id.clone(), label: m.label(), note: Some(format!("{}%", m.scale_percent())) }).collect(),
-            monitor_missing: self.monitor_missing,
+            monitor_missing: self.monitors_missing > 0,
+            monitor_fallback: self.monitor_fallback,
         }
     }
 
     fn open_settings(&mut self) {
-        self.find_monitor();
+        self.list_monitors();
         self.refresh_settings_win();
         if let Some(win) = &self.settings_win {
             unsafe {
@@ -1921,7 +1969,12 @@ impl App {
             }
             self.settings_win = None;
         }
-        self.settings_win = settings_win::SettingsWin::open(self.monitor, self.scale, self.settings_model());
+        let shown_on = self.windows.first().map(|w| (w.monitor, w.scale));
+        let (rect, scale) = monitor::under_cursor(&self.monitors).map(|m| (m.rect, m.scale())).or(shown_on).unwrap_or_else(|| {
+            let m = monitor::primary_fallback();
+            (m.rect, m.scale())
+        });
+        self.settings_win = settings_win::SettingsWin::open(rect, scale, self.settings_model());
     }
 
     fn settings_action(&mut self, action: settings_win::Action) {
@@ -1943,7 +1996,7 @@ impl App {
             other => {
                 self.hook_error = None;
                 self.apply_setting(other);
-                let flips = !matches!(other, settings_win::Action::Autostart | settings_win::Action::MonitorPrimary | settings_win::Action::Monitor(_));
+                let flips = !matches!(other, settings_win::Action::Autostart | settings_win::Action::MonitorPrimary | settings_win::Action::MonitorAll | settings_win::Action::Monitor(_));
                 if self.hook_error.is_none() && flips {
                     if let Some(win) = &mut self.settings_win {
                         win.flipped(other);
@@ -1980,17 +2033,7 @@ impl App {
                 let (x, y) = point(lp);
                 if let Some(kind) = win.dragging_slider {
                     if let Some(v) = win.slider_drag(kind, x) {
-                        let hov = match kind {
-                            settings_win::SliderKind::Tint => {
-                                self.renderer.glass_tint = v;
-                                settings_win::Action::GlassTint(v)
-                            }
-                            settings_win::SliderKind::Blur => {
-                                self.renderer.glass_blur = v;
-                                settings_win::Action::GlassBlur(v)
-                            }
-                        };
-                        self.kick();
+                        let hov = self.preview_slider(kind, v);
                         let model = self.settings_model();
                         if let Some(w) = &mut self.settings_win {
                             w.hovered = Some(hov);
@@ -2028,17 +2071,7 @@ impl App {
                 if let Some((kind, v)) = win.slider_hit(x, y) {
                     win.dragging_slider = Some(kind);
                     unsafe { let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(win.hwnd); }
-                    let hov = match kind {
-                        settings_win::SliderKind::Tint => {
-                            self.renderer.glass_tint = v;
-                            settings_win::Action::GlassTint(v)
-                        }
-                        settings_win::SliderKind::Blur => {
-                            self.renderer.glass_blur = v;
-                            settings_win::Action::GlassBlur(v)
-                        }
-                    };
-                    self.kick();
+                    let hov = self.preview_slider(kind, v);
                     let model = self.settings_model();
                     if let Some(w) = &mut self.settings_win {
                         w.hovered = Some(hov);
@@ -2052,11 +2085,7 @@ impl App {
                 if let Some(kind) = win.dragging_slider.take() {
                     unsafe { let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture(); }
                     if let Some(v) = win.slider_drag(kind, x) {
-                        match kind {
-                            settings_win::SliderKind::Tint => self.renderer.glass_tint = v,
-                            settings_win::SliderKind::Blur => self.renderer.glass_blur = v,
-                        }
-                        self.kick();
+                        self.preview_slider(kind, v);
                     }
                     system::save_settings(self.settings());
                     let model = self.settings_model();
@@ -2089,8 +2118,8 @@ impl App {
         }
         Some(LRESULT(0))
     }
+
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let lp = if (WM_MOUSEMOVE..=WM_MBUTTONDBLCLK).contains(&msg) { self.renderer.canvas_point(lp) } else { lp };
         match msg {
             WM_AUTOSTART_DONE => {
                 let model = self.settings_model();
@@ -2104,193 +2133,29 @@ impl App {
             }
             WM_TIMER => match wp.0 {
                 T_CHECK => self.tick(),
-                T_DWELL => {
-                    unsafe { let _ = KillTimer(Some(self.hwnd), T_DWELL); }
-                    let inside = self.cursor_inside();
-                    self.hover_in &= inside;
-                    self.notch.on_dwell(inside);
-                    self.kick();
-                }
                 T_SETTLE => {
-                    unsafe { let _ = KillTimer(Some(self.hwnd), T_SETTLE); }
-                    let sample = self.notch.is_settled_rest();
-                    self.check_screen(sample);
-                }
-                T_CARET => {
-                    self.caret = !self.caret;
-                    self.redraw();
+                    unsafe { let _ = KillTimer(Some(self.host), T_SETTLE); }
+                    self.check_screens();
                 }
                 T_CONN => self.next_connection_banner(),
                 T_ALERT => {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_ALERT);
-                        let _ = KillTimer(Some(self.hwnd), T_CONN);
-                    }
+                    self.stop_banner_timers();
                     self.conn_busy = false;
-                    self.notch.on_alert_end();
+                    self.end_alerts();
                     self.finish_approval(approve::Answer::Ask);
-                    if self.hover_in && self.notch.on_enter() {
-                        unsafe { SetTimer(Some(self.hwnd), T_DWELL, DWELL_MS, None) };
+                    let approving = self.approval.is_some();
+                    for w in self.windows.iter_mut().filter(|w| w.hover_in && !approving) {
+                        if w.notch.on_enter() {
+                            unsafe { SetTimer(Some(w.hwnd), T_DWELL, DWELL_MS, None) };
+                        }
                     }
-                    self.kick();
+                    self.kick_all();
                 }
                 _ => return None,
             },
-            WM_MOUSEMOVE => {
-                if self.seek_drag.is_some() {
-                    self.update_seek((lp.0 & 0xffff) as i16 as f32);
-                    return Some(LRESULT(0));
-                }
-                if !self.tracking {
-                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-                    self.tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
-                }
-                if self.cursor_inside() {
-                    self.pause_banner();
-                }
-                if !self.hover_in && self.cursor_inside() {
-                    self.hover_in = true;
-                    if self.notch.on_enter() && self.banner_target().is_none() && self.approval.is_none() {
-                        unsafe { SetTimer(Some(self.hwnd), T_DWELL, DWELL_MS, None) };
-                    }
-                    self.kick();
-                }
-                let hover = if self.notch.mode == Mode::Expanded {
-                    let x = (lp.0 & 0xffff) as i16 as f32;
-                    let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.top_px();
-                    self.hit(x, y)
-                } else { None };
-                if hover != self.hovered_button { self.hovered_button = hover; self.redraw(); }
-                if self.notch.mode == Mode::Expanded {
-                    let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.top_px());
-                    if !self.nav_open && hover == Some(Button::Dots) {
-                        self.set_nav(true);
-                    } else if self.nav_open && !render::in_nav_zone(self.win.2 as f32 / 2.0, self.scale, render::panel_size(self.page)[1], x, y) {
-                        self.set_nav(false);
-                    }
-                }
-                let hot = self.notch.mode == Mode::Alert && self.banner_target().is_some() && {
-                    let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.top_px());
-                    let b = render::banner_close(self.win.2 as f32 / 2.0, self.scale, self.notch.size()[0], self.style == notch::Style::Pill);
-                    x >= b.left && x <= b.right && y >= b.top && y <= b.bottom
-                };
-                if hot != self.renderer.close_hot { self.renderer.close_hot = hot; self.redraw(); }
-            }
-            WM_SETCURSOR if self.banner_target().is_some() || self.approval.is_some() => {
-                unsafe { let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok()); }
-                return Some(LRESULT(1));
-            }
-            WM_SETCURSOR if self.hovered_button.is_some_and(|b| b.enabled(self.track.as_ref())) => {
-                let cursor = if self.hovered_button == Some(Button::ListInput) { IDC_IBEAM } else { IDC_HAND };
-                unsafe { let _ = SetCursor(LoadCursorW(None, cursor).ok()); }
-                return Some(LRESULT(1));
-            }
-            WM_MOUSELEAVE => {
-                if self.seek_drag.is_some() {
-                    self.tracking = false;
-                    return Some(LRESULT(0));
-                }
-                self.hovered_button = None;
-                if std::mem::take(&mut self.renderer.close_hot) { self.redraw(); }
-                self.tracking = false;
-                self.hover_in = false;
-                self.resume_banner();
-                unsafe { let _ = KillTimer(Some(self.hwnd), T_DWELL); }
-                if !self.editing && self.seek_drag.is_none() {
-                    self.notch.on_leave();
-                }
-                self.kick();
-            }
-            WM_CHAR if self.editing => self.type_char(wp.0 as u16),
-            WM_ACTIVATE if self.editing && (wp.0 & 0xffff) as u32 == WA_INACTIVE => self.end_edit(),
-            WM_MOUSEWHEEL if self.notch.mode == Mode::Expanded && matches!(self.page, Page::Todo | Page::Notify | Page::Task) => {
-                let delta = ((wp.0 >> 16) & 0xffff) as i16;
-                let max = self.rows().saturating_sub(if self.page == Page::Notify { NOTE_ROWS } else { LIST_ROWS });
-                let scroll = match self.page {
-                    Page::Notify => &mut self.note_scroll,
-                    Page::Task => &mut self.task_scroll,
-                    _ => &mut self.todo_scroll,
-                };
-                *scroll = if delta > 0 { scroll.saturating_sub(1) } else { (*scroll + 1).min(max) };
-                if self.page == Page::Notify { self.kick(); } else { self.redraw(); }
-            }
-            WM_LBUTTONDOWN => {
-                let x = (lp.0 & 0xffff) as i16 as f32;
-                let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.top_px();
-                if self.notch.mode == Mode::Expanded && self.hit(x, y) == Some(Button::Seek) {
-                    self.seek_drag = self.track.as_ref().and_then(SeekDrag::new);
-                    if self.seek_drag.is_some() {
-                        unsafe { SetCapture(self.hwnd); }
-                        if unsafe { GetCapture() } != self.hwnd { self.seek_drag = None; }
-                        self.hovered_button = Some(Button::Seek);
-                        self.update_seek(x);
-                    }
-                }
-            }
-            WM_CAPTURECHANGED | WM_CANCELMODE => {
-                self.cancel_seek();
-                self.release_stale_hover();
-                self.redraw();
-            }
-            WM_LBUTTONUP => {
-                let x = (lp.0 & 0xffff) as i16 as f32;
-                let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.top_px();
-                if self.seek_drag.is_some() {
-                    self.update_seek(x);
-                    let drag = self.seek_drag.take().unwrap();
-                    if drag.current(self.music.snapshot().as_ref()) {
-                        self.music.seek(&drag.track);
-                        let mut preview = drag.track;
-                        preview.at = Some(Instant::now());
-                        self.track = Some(preview);
-                    }
-                    unsafe { if GetCapture() == self.hwnd { let _ = ReleaseCapture(); } }
-                    self.release_stale_hover();
-                    self.redraw();
-                    return Some(LRESULT(0));
-                }
-                if let Some(p) = &self.approval {
-                    let plain = p.options.is_empty();
-                    let labels = self.banner.as_ref().map(|b| b.choices.clone()).unwrap_or_default();
-                    let size = self.notch.size();
-                    let hit = render::approve_buttons(self.win.2 as f32 / 2.0, self.scale, size[0], size[1], &labels)
-                        .iter().position(|b| x >= b.left && x <= b.right && y >= b.top && y <= b.bottom);
-                    if let Some(i) = hit {
-                        self.finish_approval(match (plain, i) {
-                            (true, 0) => approve::Answer::Allow,
-                            (true, _) => approve::Answer::Deny,
-                            (false, i) => approve::Answer::Choice(i),
-                        });
-                    }
-                    return Some(LRESULT(0));
-                }
-                let close = render::banner_close(self.win.2 as f32 / 2.0, self.scale, self.notch.size()[0], self.style == notch::Style::Pill);
-                match self.banner_target() {
-                    Some(_) if x >= close.left && x <= close.right && y >= close.top && y <= close.bottom => {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), T_ALERT);
-                            let _ = KillTimer(Some(self.hwnd), T_DWELL);
-                            let _ = KillTimer(Some(self.hwnd), T_CONN);
-                        }
-                        self.conn_busy = false;
-                        self.conn_queue.clear();
-                        self.banner_paused = false;
-                        self.banner_swap_at = None;
-                        self.renderer.banner_prev = None;
-                        self.notch.on_alert_end();
-                        self.kick();
-                    }
-                    Some(target) => open_target(target),
-                    None => {
-                        if !self.bubble_click(x, y) {
-                            self.click(x, y);
-                        }
-                    }
-                }
-            }
             WM_SCREENEVENT => {
-                self.bump_liquid_poll();
-                unsafe { SetTimer(Some(self.hwnd), T_SETTLE, SETTLE_MS, None); }
+                self.windows.iter_mut().for_each(NotchWin::bump_liquid_poll);
+                self.check_soon();
             }
             WM_LOCKKEY => {
                 let (name, on) = status::lock_state(wp.0);
@@ -2306,9 +2171,7 @@ impl App {
                 let title = if muted { tr("Đã tắt tiếng", "Muted").to_string() } else { format!("{} {pct}%", tr("Âm lượng", "Volume")) };
                 let level = if muted { 0.0 } else { pct as f32 / 100.0 };
                 self.show_banner(status_toast(tr("Loa", "Speaker"), title, "", Some(level), if muted { render::ICON_MUTE } else { render::ICON_VOLUME }), STATUS_MS);
-                if !self.animating {
-                    self.redraw();
-                }
+                self.redraw_resting();
             }
             WM_MIC => self.mic_changed(lp.0 != 0),
             WM_POWERBROADCAST if wp.0 as u32 == PBT_APMPOWERSTATUSCHANGE => system::battery_changed(),
@@ -2328,45 +2191,40 @@ impl App {
             }
             WM_MUSIC => {
                 self.refresh_music();
-                if !self.animating {
-                    self.redraw();
-                }
+                self.redraw_resting();
             }
             activity::WM_ACTIVITY => {
                 let current = self.activity.latest(Instant::now());
                 self.activity_banner(current);
             }
-            render::WM_ICONS => {
-                if self.active_page == Some(Page::Notify) || (!self.hidden && self.notch.mode == Mode::Alert) {
-                    self.redraw();
-                }
-            }
             notify::WM_NOTIFY => {
                 let (new, notes) = self.notifications.take();
-                let mut redraw = false;
+                let (listed, mut queued) = (notes.is_some(), false);
                 if let Some(list) = notes {
                     self.notes = list;
-                    self.clamp_scroll();
-                    redraw = self.active_page == Some(Page::Notify) && !self.hidden && !self.animating;
+                    self.clamp_scrolls();
                 }
                 if !new.is_empty() {
                     let mut pushed = false;
                     for toast in new {
-                        let dup = self.conn_queue.last().or_else(|| self.banner.as_ref().filter(|_| self.notch.mode == Mode::Alert))
+                        let dup = self.conn_queue.last().or_else(|| self.banner.as_ref().filter(|_| self.in_alert()))
                             .is_some_and(|last| last.app == toast.app && last.title == toast.title && last.body == toast.body);
                         if !dup {
                             self.conn_queue.push(toast);
                             pushed = true;
                         }
                     }
-                    if !self.conn_busy && !self.banner_paused && !self.hidden && self.notch.mode != Mode::Expanded && self.approval.is_none() {
+                    if !self.conn_busy && !self.banner_paused && self.has_room() && self.approval.is_none() {
                         self.next_connection_banner();
-                    } else if pushed && !self.hidden && self.notch.mode == Mode::Alert && !self.animating {
-                        redraw = true;
+                    } else {
+                        queued = pushed;
                     }
                 }
-                if redraw {
-                    self.redraw();
+                for at in 0..self.windows.len() {
+                    let w = &self.windows[at];
+                    if !w.animating && ((listed && w.active_page == Some(Page::Notify)) || (queued && w.in_alert())) {
+                        self.redraw(at);
+                    }
                 }
             }
             WM_CONN => {
@@ -2411,9 +2269,11 @@ impl App {
             }
             localsend::WM_LOCALSEND => {
                 if self.localsend.take_picked_ready() && render::page_shown(Page::LocalSend) {
-                    self.page = Page::LocalSend;
-                    self.hover_in = true;
-                    self.notch.open_panel();
+                    let asker = self.picker_from.take().and_then(|hwnd| self.window_at(hwnd)).filter(|at| !self.windows[*at].hidden);
+                    if let Some(at) = asker.or_else(|| self.windows.iter().position(|w| !w.hidden)) {
+                        self.leave_editing(&[self.windows[at].hwnd]);
+                        self.windows[at].open_page(Page::LocalSend);
+                    }
                 }
                 if let Some((title, body, open_dir)) = self.localsend.take_done_banner() {
                     let toast = Toast {
@@ -2431,9 +2291,248 @@ impl App {
                     };
                     self.show_banner(toast, ALERT_MS);
                 }
-                self.renderer.localsend = self.localsend.snapshot();
-                self.kick();
+                let snap = self.localsend.snapshot();
+                for w in &mut self.windows {
+                    w.renderer.localsend = snap.clone();
+                }
+                self.kick_all();
                 return Some(LRESULT(0));
+            }
+            approve::WM_APPROVE => {
+                if self.approval.as_ref().is_some_and(|p| self.approve.take_cancelled(p.id)) {
+                    self.finish_approval(approve::Answer::Ask);
+                }
+                self.approve_next();
+                return Some(LRESULT(0));
+            }
+            usage::WM_USAGE if !render::page_shown(Page::Usage) => return Some(LRESULT(0)),
+            usage::WM_USAGE => {
+                let snap = self.usage.snapshot();
+                render::set_usage_apps(snap.mask());
+                let day = (usage::now_secs() + system::utc_offset_min() * 60).div_euclid(86_400);
+                self.usage_alerts.extend(self.usage_watch.check(&snap, day));
+                for w in &mut self.windows {
+                    show_usage(w, &snap);
+                }
+                self.usage_banner();
+                self.kick_all();
+                return Some(LRESULT(0));
+            }
+            WM_WEATHER => {
+                let before = self.wx.place.clone();
+                self.wx = self.weather.snapshot();
+                if self.wx.place != before {
+                    system::save_settings(self.settings());
+                }
+                if self.awaiting_city && !self.wx.looking {
+                    self.awaiting_city = false;
+                    if self.wx.not_found.is_none() {
+                        self.city_draft.clear();
+                        if self.editing_hwnd.and_then(|hwnd| self.window_at(hwnd)).is_some_and(|at| self.windows[at].page == Page::Weather) {
+                            self.end_edit();
+                        }
+                    }
+                }
+                self.redraw_resting();
+            }
+            WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => self.weather.refresh(),
+            WM_DEVICECHANGE => {
+                if let Some((change, path)) = usb::parse_message(wp, lp) {
+                    self.usb_changed(change, &path);
+                }
+            }
+            WM_TRAY => {
+                match (lp.0 & 0xffff) as u32 {
+                    WM_LBUTTONUP => self.open_settings(),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => self.menu(),
+                    _ => {}
+                }
+            }
+            WM_RELAYOUT => self.reconcile_monitors(true),
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                self.look.system_light = system::windows_light();
+                self.apply_look();
+                self.reconcile_monitors(msg == WM_DISPLAYCHANGE);
+            }
+            m if m == self.taskbar_created && m != 0 => self.tray(NIM_ADD),
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    fn asks_here(&self, at: usize) -> bool {
+        self.approval.is_some() && self.windows[at].in_alert()
+    }
+
+    fn handle_notch(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let at = self.window_at(hwnd)?;
+        let lp = if (WM_MOUSEMOVE..=WM_MBUTTONDBLCLK).contains(&msg) { self.windows[at].renderer.canvas_point(lp) } else { lp };
+        match msg {
+            WM_TIMER => match wp.0 {
+                T_DWELL => {
+                    let w = &mut self.windows[at];
+                    w.stop_dwell();
+                    let inside = w.cursor_inside();
+                    w.hover_in &= inside;
+                    w.notch.on_dwell(inside);
+                    self.kick(at);
+                }
+                T_CARET => {
+                    self.caret = !self.caret;
+                    self.redraw(at);
+                }
+                _ => return None,
+            },
+            WM_MOUSEMOVE => {
+                if self.windows[at].seek_drag.is_some() {
+                    self.update_seek(at, (lp.0 & 0xffff) as i16 as f32);
+                    return Some(LRESULT(0));
+                }
+                if !self.windows[at].tracking {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.windows[at].hwnd, dwHoverTime: 0 };
+                    self.windows[at].tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
+                }
+                if self.windows[at].cursor_inside() {
+                    self.pause_banner(at);
+                }
+                if !self.windows[at].hover_in && self.windows[at].cursor_inside() {
+                    self.windows[at].hover_in = true;
+                    if self.windows[at].notch.on_enter() && self.banner_target(at).is_none() && !self.asks_here(at) {
+                        unsafe { SetTimer(Some(self.windows[at].hwnd), T_DWELL, DWELL_MS, None) };
+                    }
+                    self.kick(at);
+                }
+                let hover = if self.windows[at].notch.mode == Mode::Expanded {
+                    let x = (lp.0 & 0xffff) as i16 as f32;
+                    let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px();
+                    self.hit(at, x, y)
+                } else { None };
+                if hover != self.windows[at].hovered_button { self.windows[at].hovered_button = hover; self.redraw(at); }
+                if self.windows[at].notch.mode == Mode::Expanded {
+                    let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px());
+                    if !self.windows[at].renderer.nav_open && hover == Some(Button::Dots) {
+                        self.set_nav(at, true);
+                    } else if self.windows[at].renderer.nav_open && !render::in_nav_zone(self.windows[at].win.2 as f32 / 2.0, self.windows[at].scale, render::panel_size(self.windows[at].page)[1], x, y) {
+                        self.set_nav(at, false);
+                    }
+                }
+                let hot = self.windows[at].notch.mode == Mode::Alert && self.banner_target(at).is_some() && {
+                    let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px());
+                    self.windows[at].over_banner_close(x, y)
+                };
+                if hot != self.windows[at].renderer.close_hot { self.windows[at].renderer.close_hot = hot; self.redraw(at); }
+            }
+            WM_SETCURSOR if self.banner_target(at).is_some() || self.asks_here(at) => {
+                unsafe { let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok()); }
+                return Some(LRESULT(1));
+            }
+            WM_SETCURSOR if self.windows[at].hovered_button.is_some_and(|b| b.enabled(self.track.as_ref())) => {
+                let cursor = if self.windows[at].hovered_button == Some(Button::ListInput) { IDC_IBEAM } else { IDC_HAND };
+                unsafe { let _ = SetCursor(LoadCursorW(None, cursor).ok()); }
+                return Some(LRESULT(1));
+            }
+            WM_MOUSELEAVE => {
+                if self.windows[at].seek_drag.is_some() {
+                    self.windows[at].tracking = false;
+                    return Some(LRESULT(0));
+                }
+                self.windows[at].hovered_button = None;
+                if std::mem::take(&mut self.windows[at].renderer.close_hot) { self.redraw(at); }
+                self.windows[at].tracking = false;
+                self.windows[at].hover_in = false;
+                self.resume_banner();
+                self.windows[at].stop_dwell();
+                if !self.edits(at) && self.windows[at].seek_drag.is_none() {
+                    self.windows[at].notch.on_leave();
+                }
+                self.kick(at);
+            }
+            WM_CHAR if self.edits(at) => self.type_char(at, wp.0 as u16),
+            WM_ACTIVATE if self.edits(at) && (wp.0 & 0xffff) as u32 == WA_INACTIVE => self.end_edit(),
+            WM_MOUSEWHEEL if self.windows[at].notch.mode == Mode::Expanded && matches!(self.windows[at].page, Page::Todo | Page::Notify | Page::Task) => {
+                let delta = ((wp.0 >> 16) & 0xffff) as i16;
+                let max = self.rows(at).saturating_sub(if self.windows[at].page == Page::Notify { NOTE_ROWS } else { LIST_ROWS });
+                let scroll = match self.windows[at].page {
+                    Page::Notify => &mut self.windows[at].note_scroll,
+                    Page::Task => &mut self.windows[at].task_scroll,
+                    _ => &mut self.windows[at].todo_scroll,
+                };
+                *scroll = if delta > 0 { scroll.saturating_sub(1) } else { (*scroll + 1).min(max) };
+                if self.windows[at].page == Page::Notify { self.kick(at); } else { self.redraw(at); }
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lp.0 & 0xffff) as i16 as f32;
+                let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px();
+                if self.windows[at].notch.mode == Mode::Expanded && self.hit(at, x, y) == Some(Button::Seek) {
+                    self.windows[at].seek_drag = self.track.as_ref().and_then(SeekDrag::new);
+                    if self.windows[at].seek_drag.is_some() {
+                        unsafe { SetCapture(self.windows[at].hwnd); }
+                        if unsafe { GetCapture() } != self.windows[at].hwnd { self.windows[at].seek_drag = None; }
+                        self.windows[at].hovered_button = Some(Button::Seek);
+                        self.update_seek(at, x);
+                    }
+                }
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                self.windows[at].cancel_seek();
+                self.release_stale_hover(at);
+                self.redraw(at);
+            }
+            WM_LBUTTONUP => {
+                let x = (lp.0 & 0xffff) as i16 as f32;
+                let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px();
+                if self.windows[at].seek_drag.is_some() {
+                    self.update_seek(at, x);
+                    let drag = self.windows[at].seek_drag.take().unwrap();
+                    if drag.current(self.music.snapshot().as_ref()) {
+                        self.music.seek(&drag.track);
+                        let mut preview = drag.track;
+                        preview.at = Some(Instant::now());
+                        self.track = Some(preview);
+                    }
+                    self.windows[at].release_capture();
+                    self.release_stale_hover(at);
+                    self.redraw(at);
+                    return Some(LRESULT(0));
+                }
+                if let Some(p) = self.approval.as_ref().filter(|_| self.windows[at].notch.mode == Mode::Alert) {
+                    let plain = p.options.is_empty();
+                    let labels = self.banner.as_ref().map(|b| b.choices.clone()).unwrap_or_default();
+                    let size = self.windows[at].notch.size();
+                    let hit = render::approve_buttons(self.windows[at].win.2 as f32 / 2.0, self.windows[at].scale, size[0], size[1], &labels)
+                        .iter().position(|b| x >= b.left && x <= b.right && y >= b.top && y <= b.bottom);
+                    if let Some(i) = hit {
+                        self.finish_approval(match (plain, i) {
+                            (true, 0) => approve::Answer::Allow,
+                            (true, _) => approve::Answer::Deny,
+                            (false, i) => approve::Answer::Choice(i),
+                        });
+                    }
+                    return Some(LRESULT(0));
+                }
+                match self.banner_target(at) {
+                    Some(_) if self.windows[at].over_banner_close(x, y) => {
+                        self.stop_banner_timers();
+                        self.windows.iter().for_each(NotchWin::stop_dwell);
+                        self.conn_busy = false;
+                        self.conn_queue.clear();
+                        self.banner_paused = false;
+                        self.windows.iter_mut().for_each(NotchWin::end_banner_swap);
+                        self.end_alerts();
+                    }
+                    Some(target) => open_target(target),
+                    None => {
+                        if !self.bubble_click(at, x, y) {
+                            self.click(at, x, y);
+                        }
+                    }
+                }
+            }
+            render::WM_ICONS => {
+                let w = &self.windows[at];
+                if w.active_page == Some(Page::Notify) || (!w.hidden && w.in_alert()) {
+                    self.redraw(at);
+                }
             }
             WM_DROPFILES => {
                 let hdrop = HDROP(wp.0 as _);
@@ -2451,71 +2550,17 @@ impl App {
                 }
                 unsafe { DragFinish(hdrop) };
                 if !paths.is_empty() && render::page_shown(Page::LocalSend) {
-                    self.page = Page::LocalSend;
-                    self.hover_in = true;
-                    self.notch.open_panel();
+                    self.leave_editing(&[self.windows[at].hwnd]);
+                    self.windows[at].open_page(Page::LocalSend);
                     self.localsend.set_page_open(true);
                     self.localsend.queue_files(paths);
-                    self.renderer.localsend = self.localsend.snapshot();
-                    self.kick();
+                    self.windows[at].renderer.localsend = self.localsend.snapshot();
+                    self.kick(at);
                 }
                 return Some(LRESULT(0));
-            }
-            approve::WM_APPROVE => {
-                if self.approval.as_ref().is_some_and(|p| self.approve.take_cancelled(p.id)) {
-                    self.finish_approval(approve::Answer::Ask);
-                }
-                self.approve_next();
-                return Some(LRESULT(0));
-            }
-            usage::WM_USAGE if !render::page_shown(Page::Usage) => return Some(LRESULT(0)),
-            usage::WM_USAGE => {
-                let snap = self.usage.snapshot();
-                render::set_usage_apps(snap.mask());
-                if !self.usage_tab_chosen || !snap.shown(usage::APPS[self.usage_tab]) {
-                    self.usage_tab = (0..usage::APPS.len()).find(|&i| snap.get(usage::APPS[i]).is_some())
-                        .or_else(|| (0..usage::APPS.len()).find(|&i| snap.shown(usage::APPS[i]))).unwrap_or(0);
-                    self.renderer.usage_tab = self.usage_tab;
-                }
-                let day = (usage::now_secs() + system::utc_offset_min() * 60).div_euclid(86_400);
-                self.usage_alerts.extend(self.usage_watch.check(&snap, day));
-                self.renderer.usage = snap;
-                self.usage_banner();
-                self.kick();
-                return Some(LRESULT(0));
-            }
-            WM_WEATHER => {
-                let before = self.wx.place.clone();
-                self.wx = self.weather.snapshot();
-                if self.wx.place != before {
-                    system::save_settings(self.settings());
-                }
-                if self.awaiting_city && !self.wx.looking {
-                    self.awaiting_city = false;
-                    if self.wx.not_found.is_none() {
-                        self.city_draft.clear();
-                        self.end_edit();
-                    }
-                }
-                if !self.animating {
-                    self.redraw();
-                }
-            }
-            WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => self.weather.refresh(),
-            WM_DEVICECHANGE => {
-                if let Some((change, path)) = usb::parse_message(wp, lp) {
-                    self.usb_changed(change, &path);
-                }
-            }
-            WM_TRAY => {
-                match (lp.0 & 0xffff) as u32 {
-                    WM_LBUTTONUP => self.open_settings(),
-                    WM_RBUTTONUP | WM_CONTEXTMENU => self.menu(),
-                    _ => {}
-                }
             }
             WM_WINDOWPOSCHANGING => {
-                let p = self.renderer.placed();
+                let p = self.windows[at].renderer.placed();
                 if p.2 > 0 && p.3 > 0 && lp.0 != 0 {
                     let wp = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
                     if (wp.flags & SWP_NOMOVE).0 == 0 {
@@ -2528,15 +2573,28 @@ impl App {
                     }
                 }
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
-                self.renderer.system_light = system::windows_light();
-                self.relayout(msg != WM_SETTINGCHANGE);
-            }
-            m if m == self.taskbar_created && m != 0 => self.tray(NIM_ADD),
+            WM_DPICHANGED => unsafe {
+                let _ = PostMessageW(Some(self.host), WM_RELAYOUT, WPARAM(0), LPARAM(0));
+            },
+            WM_CLOSE => unsafe {
+                let _ = PostMessageW(Some(self.host), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
             _ => return None,
         }
         Some(LRESULT(0))
     }
+}
+
+fn banner_swap(since: Instant) -> f32 {
+    (since.elapsed().as_secs_f32() / anim::BANNER_SWAP_S).min(1.0)
+}
+
+fn show_usage(w: &mut NotchWin, snap: &usage::Snapshot) {
+    let tabs = || 0..usage::APPS.len();
+    if !w.usage_tab_chosen || !snap.shown(usage::APPS[w.renderer.usage_tab]) {
+        w.renderer.usage_tab = tabs().find(|&i| snap.get(usage::APPS[i]).is_some()).or_else(|| tabs().find(|&i| snap.shown(usage::APPS[i]))).unwrap_or(0);
+    }
+    w.renderer.usage = snap.clone();
 }
 
 fn about_text(version: &str) -> String {
@@ -3067,10 +3125,38 @@ fn power_toast(e: system::PowerEvent, b: system::Battery) -> Toast {
     }
 }
 
+#[derive(Clone, PartialEq, Debug)]
 enum WaitMode {
     Idle,
-    Animate(Option<HANDLE>),
+    Animate(Vec<HANDLE>, u32),
     Timed(u32),
+}
+
+fn wait_for(wants: impl Iterator<Item = Want>) -> WaitMode {
+    let mut waitables = Vec::new();
+    let timeout = wants
+        .filter_map(|want| match want {
+            Want::Nothing => None,
+            Want::Frame(None) => Some(TIMED_FRAME_MS),
+            Want::Frame(Some(h)) => {
+                waitables.push(h);
+                Some(FRAME_STALL_MS)
+            }
+            Want::After(ms) => Some(ms),
+        })
+        .min();
+    waitables.truncate(MAX_WAITABLES);
+    match timeout {
+        None => WaitMode::Idle,
+        Some(ms) if waitables.is_empty() => WaitMode::Timed(ms),
+        Some(ms) => WaitMode::Animate(waitables, ms),
+    }
+}
+
+fn message_wait(waitables: &[HANDLE], ms: u32) -> Option<Option<HANDLE>> {
+    let r = unsafe { MsgWaitForMultipleObjectsEx(Some(waitables).filter(|w| !w.is_empty()), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    let signaled = waitables.get(r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize).copied();
+    (r == WAIT_TIMEOUT || signaled.is_some()).then_some(signaled)
 }
 
 struct MotionProbe {
@@ -3163,7 +3249,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
-    let handled = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().and_then(|app| app.handle(msg, wp, lp))));
+    let handled = APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().and_then(|app| app.handle(msg, wp, lp)),
+        Err(_) => {
+            RELAYOUT_DUE.fetch_or(matches!(msg, WM_DISPLAYCHANGE | WM_RELAYOUT), Ordering::Relaxed);
+            None
+        }
+    });
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+}
+
+extern "system" fn notch_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().and_then(|app| app.handle_notch(hwnd, msg, wp, lp)),
+        Err(_) => {
+            RELAYOUT_DUE.fetch_or(msg == WM_DPICHANGED, Ordering::Relaxed);
+            None
+        }
+    });
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
 }
 
@@ -3205,7 +3308,6 @@ fn run() -> windows::core::Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("PuwNotchWindow");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
@@ -3213,74 +3315,52 @@ fn run() -> windows::core::Result<()> {
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: app_icon(false),
             hIconSm: app_icon(true),
-            lpszClassName: class,
+            lpszClassName: HOST_CLASS,
             ..Default::default()
         };
         RegisterClassExW(&wc);
+        RegisterClassExW(&WNDCLASSEXW { lpfnWndProc: Some(notch_wndproc), lpszClassName: notch_win::CLASS, ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpfnWndProc: Some(alert_wndproc), lpszClassName: task_alert::CLASS, ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpfnWndProc: Some(settings_wndproc), lpszClassName: settings_win::CLASS, ..wc });
-        let hwnd = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class,
-            w!("PUW Notch"),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            Some(instance),
-            None,
-        )?;
-        DragAcceptFiles(hwnd, true);
-        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
-        let _ = ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, None); // WM_COPYGLOBALDATA
-        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+        let host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HOST_CLASS, w!("PUW Notch"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?;
 
         let settings = system::load_settings();
         render::set_pages_on(settings.pages);
         i18n::set_lang(settings.lang);
         let (time, date) = system::clock();
         let mut app = App {
-            hwnd,
-            notch: Notch::new(settings.minimal),
-            renderer: { let mut r = Renderer::new()?; r.style = settings.style; r.glass = settings.glass; r.glass_style = settings.glass_style; r.theme = settings.theme; r.glass_tint = settings.glass_tint; r.glass_blur = settings.glass_blur; r.system_light = system::windows_light(); r },
-            scale: 1.0,
-            monitor: RECT::default(),
-            win: (0, 0, 1, 1),
+            host,
+            windows: Vec::new(),
+            look: Look::of(&settings),
+            minimal: settings.minimal,
+            live: false,
+            work: OpenWork::default(),
             monitor_choice: settings.monitor.clone(),
             monitors: Vec::new(),
-            monitor_missing: false,
-            hidden: false,
-            tracking: false,
-            hover_in: false,
-            animating: false,
-            last_frame: Instant::now(),
+            monitors_missing: 0,
+            monitor_fallback: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             time,
             date,
             battery: system::battery(),
-            notifications: notify::Watcher::start(hwnd, settings.notes_cleared),
+            notifications: notify::Watcher::start(host, settings.notes_cleared),
             banner: None,
             banner_at: Instant::now(),
-            banner_swap_at: None,
             banner_paused: false,
-            lyrics_open: false,
             usb_last: None,
             last_brightness: None,
             audio: audio::Audio::new(),
             mic_muted: None,
-            audio_ticks: 0,
-            music: music::Music::start(hwnd),
-            usage: usage::Monitor::start(hwnd),
+            ticks: 0,
+            music: music::Music::start(host),
+            usage: usage::Monitor::start(host),
             approve: {
-                let server = approve::Server::start(hwnd);
+                let server = approve::Server::start(host);
                 server.set_enabled(settings.approve);
                 if let Some(env) = hooks::Env::real() {
                     hooks::sync_scripts(&env);
                 }
-                antigravity::watch(server.queue(), server.cancelled(), server.enabled(), hwnd);
+                antigravity::watch(server.queue(), server.cancelled(), server.enabled(), host);
                 server
             },
             approval: None,
@@ -3292,91 +3372,56 @@ fn run() -> windows::core::Result<()> {
             conn_list: None,
             vpn_was_up: false,
             vpn_lost: None,
-            usage_tab: 0,
-            usage_tab_chosen: false,
             track: None,
-            seek_drag: None,
-            robot: robot::Robot::default(),
             robot_on: settings.robot,
-            style: settings.style,
-            robot_at: Instant::now(),
             paused_since: None,
             started: Instant::now(),
-            hovered_button: None,
-            last_foreground: None,
-            rested: 0,
-            liquid_fast_until: Instant::now(),
-            liquid_polled: Instant::now(),
-            focus_mins: 0,
-            logged_open: false,
-            last_gap_log: None,
-            motion: MotionProbe::default(),
             last_slow_tick: None,
-            nav_open: false,
-            page: Page::Music,
             todo: todo::Todo::load(system::now_stamp()),
             tasks: task::Tasks::load(system::now_stamp()),
-            task_sel: None,
-            task_pick: (2026, 1),
             task_alert: None,
+            task_alert_drawn: Instant::now(),
             settings_win: None,
             task_pending: Vec::new(),
             task_minute: 0,
-            task_scroll: 0,
             today: system::today(),
             draft: String::new(),
-            editing: false,
+            editing_hwnd: None,
             edit_item: None,
             caret: false,
-            todo_scroll: 0,
             notes: Vec::new(),
-            note_scroll: 0,
-            note_pos: 0.0,
             health: health::Health::load(system::today()),
             activity: activity::Watch::new(settings.activity),
             reminder: None,
             task_bubble: None,
-            bubble_kind: None,
-            bubble_since: Instant::now(),
             focus: Focus::default(),
-            settings_open: None,
-            page_anim: None,
-            icons_morphing: false,
-            active_page: None,
             prev_foreground: HWND::default(),
             high_surrogate: None,
-            weather: weather::Weather::start(hwnd, settings.place.clone()),
+            weather: weather::Weather::start(host, settings.place.clone()),
             wx: weather::State { place: settings.place.clone(), ..weather::State::default() },
             city_draft: String::new(),
             awaiting_city: false,
-            page_since: Instant::now(),
-            chart_since: Instant::now(),
             unit: settings.unit.unwrap_or_else(weather::Unit::automatic),
             unit_chosen: settings.unit.is_some(),
             sun_view: settings.sun_view,
-            cal_year: 0,
-            cal_month: 0,
-            cal_sel: 0,
-            cal_lunar: false,
-            cal_zone: None,
-            cal_zone_at: None,
-            localsend: localsend::LocalSend::new(hwnd),
+            localsend: localsend::LocalSend::new(host),
+            picker_from: None,
         };
         app.refresh_audio();
-        let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &status::VIDEO_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let _ = RegisterPowerSettingNotification(HANDLE(host.0), &status::VIDEO_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
         status::take_volume_keys(settings.volume_keys);
-        status::watch_lock_keys(hwnd);
-        connectivity::watch(hwnd);
-        usb::register(hwnd);
-        app.layout();
-        app.redraw();
-        app.kick();
+        status::watch_lock_keys(host);
+        connectivity::watch(host);
+        usb::register(host);
+        app.reconcile_monitors(false);
+        if app.windows.is_empty() {
+            return Err(E_FAIL.into());
+        }
         app.tray(NIM_ADD);
         APP.with(|a| *a.borrow_mut() = Some(app));
 
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        screen::watch(hwnd);
-        SetTimer(Some(hwnd), T_CHECK, CHECK_MS, None);
+        screen::watch(host);
+        SetTimer(Some(host), T_CHECK, CHECK_MS, None);
 
         let mut msg = MSG::default();
         'main: loop {
@@ -3389,25 +3434,12 @@ fn run() -> windows::core::Result<()> {
             }
             let mode = APP.with(|a| a.borrow().as_ref().map_or(WaitMode::Idle, App::wait_mode));
             let ready = match mode {
-                WaitMode::Animate(Some(h)) => {
-                    let r = MsgWaitForMultipleObjectsEx(Some(&[h]), 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT
-                }
-                WaitMode::Animate(None) => {
-                    let r = MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    r == WAIT_TIMEOUT
-                }
-                WaitMode::Timed(ms) => {
-                    let r = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    r == WAIT_TIMEOUT
-                }
-                WaitMode::Idle => {
-                    let _ = MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    false
-                }
+                WaitMode::Idle => message_wait(&[], INFINITE),
+                WaitMode::Timed(ms) => message_wait(&[], ms),
+                WaitMode::Animate(waitables, ms) => message_wait(&waitables, ms),
             };
-            if ready {
-                APP.with(|a| if let Some(app) = a.borrow_mut().as_mut() { app.on_wait_ready(); });
+            if let Some(signaled) = ready {
+                APP.with(|a| if let Some(app) = a.borrow_mut().as_mut() { app.on_wait_ready(signaled); });
             }
         }
         let app = APP.with(|a| a.borrow_mut().take());
@@ -3958,6 +3990,100 @@ mod tests {
             UnregisterClassW(class, Some(instance)).unwrap();
             assert!(quit, "destroying the window must stop the message loop");
             assert_eq!(msg.wParam.0, 0);
+        }
+    }
+
+    unsafe fn with_notch_class(test: impl FnOnce()) {
+        let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(notch_wndproc),
+            hInstance: instance,
+            lpszClassName: notch_win::CLASS,
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassExW(&wc), 0);
+        test();
+        UnregisterClassW(notch_win::CLASS, Some(instance)).unwrap();
+    }
+
+    fn quit_was_asked() -> bool {
+        unsafe { PeekMessageW(&mut MSG::default(), None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool()
+    }
+
+    fn test_monitor(id: &str, left: i32, dpi: u32) -> monitor::Monitor {
+        monitor::Monitor { id: id.into(), rect: RECT { left, top: 0, right: left + 1920, bottom: 1080 }, dpi, ..monitor::primary_fallback() }
+    }
+
+    #[test]
+    fn removing_a_notch_window_leaves_the_app_and_the_other_notch_running() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            with_notch_class(|| {
+                let look = Look::of(&system::Settings::default());
+                let mut main = NotchWin::open(&test_monitor("main", 0, 96), &look, false).unwrap();
+                let side = NotchWin::open(&test_monitor("side", -1920, 144), &look, true).unwrap();
+                assert_eq!((main.scale, side.scale), (1.0, 1.5), "each has the scale of its own monitor");
+                assert!(side.win.0 < 0 && main.win.0 > 0);
+
+                main.open_page(Page::Todo);
+                main.renderer.nav_open = true;
+                main.notch.set_hidden(false);
+                main.todo_scroll = 3;
+                assert_eq!((side.notch.mode, side.todo_scroll, side.renderer.nav_open, side.hover_in), (Mode::Mini, 0, false, false), "the other one does not follow");
+
+                let hwnd = side.hwnd;
+                drop(side);
+                assert!(!IsWindow(Some(hwnd)).as_bool() && IsWindow(Some(main.hwnd)).as_bool());
+                assert!(!quit_was_asked(), "one notch gone must not stop the message loop");
+                APP.with(|app| {
+                    let _busy = app.borrow_mut();
+                    drop(main);
+                });
+                assert!(!quit_was_asked(), "nor the last one, nor while the app is busy");
+            });
+        }
+    }
+
+    #[test]
+    fn a_page_is_worked_for_while_any_window_shows_it() {
+        let work = |windows: &[(Mode, bool, Page)]| open_work(windows.iter().copied());
+        assert_eq!(work(&[]), OpenWork::default());
+        let (music, usage) = ((Mode::Expanded, false, Page::Music), (Mode::Expanded, false, Page::Usage));
+        assert_eq!(work(&[music, (Mode::Collapsed, false, Page::Usage)]), OpenWork { pill: true, music: true, ..OpenWork::default() });
+        assert_eq!(work(&[music, usage]), OpenWork { music: true, usage: true, ..OpenWork::default() });
+        assert_eq!(work(&[(Mode::Expanded, true, Page::Music), (Mode::Hidden, true, Page::Usage)]), OpenWork::default(), "hidden windows need nothing");
+        assert!(work(&[(Mode::Mini, false, Page::Music), (Mode::Expanded, false, Page::LocalSend)]).localsend);
+    }
+
+    #[test]
+    fn the_app_waits_for_the_frames_of_every_moving_window_or_the_earliest_check() {
+        let (a, b) = (HANDLE(8 as _), HANDLE(12 as _));
+        let wait = |wants: &[Want]| wait_for(wants.iter().copied());
+        assert_eq!(wait(&[]), WaitMode::Idle);
+        assert_eq!(wait(&[Want::Nothing, Want::Nothing]), WaitMode::Idle, "at rest nothing wakes the app");
+        assert_eq!(wait(&[Want::Frame(Some(a)), Want::Nothing, Want::Frame(Some(b))]), WaitMode::Animate(vec![a, b], FRAME_STALL_MS));
+        assert_eq!(wait(&[Want::Frame(Some(a)), Want::After(160)]), WaitMode::Animate(vec![a], FRAME_STALL_MS));
+        assert_eq!(wait(&[Want::Frame(Some(a)), Want::After(5)]), WaitMode::Animate(vec![a], 5));
+        assert_eq!(wait(&[Want::After(160), Want::After(40), Want::Nothing]), WaitMode::Timed(40));
+        assert_eq!(wait(&[Want::Frame(None), Want::After(160)]), WaitMode::Timed(TIMED_FRAME_MS));
+        let many = vec![Want::Frame(Some(a)); MAX_WAITABLES + 5];
+        assert!(matches!(wait(&many), WaitMode::Animate(waitables, _) if waitables.len() == MAX_WAITABLES), "Windows takes no more at once");
+    }
+
+    #[test]
+    fn a_signaled_window_is_told_apart_from_a_message() {
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+        unsafe {
+            let (a, b) = (CreateEventW(None, true, false, None).unwrap(), CreateEventW(None, true, false, None).unwrap());
+            assert_eq!(message_wait(&[a, b], 0), Some(None), "timed out");
+            SetEvent(b).unwrap();
+            assert_eq!(message_wait(&[a, b], 0), Some(Some(b)));
+            PostMessageW(None, WM_APP, WPARAM(0), LPARAM(0)).unwrap();
+            assert_eq!(message_wait(&[a], 0), None, "a message is handled first");
+            assert!(PeekMessageW(&mut MSG::default(), None, WM_APP, WM_APP, PM_REMOVE).as_bool());
+            CloseHandle(a).unwrap();
+            CloseHandle(b).unwrap();
         }
     }
 }

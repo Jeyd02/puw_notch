@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -163,34 +165,109 @@ fn overhangs_monitor(r: RECT, monitor: RECT) -> bool {
     r.left < monitor.left - 1 || r.top < monitor.top - 1 || r.right > monitor.right + 1 || r.bottom > monitor.bottom + 1
 }
 
-fn fullscreen_for_monitor(shell_fullscreen: bool, fg_rect: Option<RECT>, monitor: RECT) -> bool {
-    match fg_rect.filter(|r| r.right > r.left && r.bottom > r.top) {
-        Some(r) => covers_monitor(r, monitor),
-        None => shell_fullscreen,
+fn is_empty(r: RECT) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+fn intersects_top_center(r: RECT, monitor: RECT) -> bool {
+    let center_x = monitor.left + (monitor.right - monitor.left) / 2;
+    r.left <= center_x && r.right > center_x && r.top <= monitor.top + PILL_H as i32 && r.bottom > monitor.top
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TopWindow {
+    hwnd: HWND,
+    rect: RECT,
+    zoomed: bool,
+}
+
+fn deciding_window(monitor: RECT, windows: &[TopWindow]) -> Option<(&TopWindow, bool)> {
+    windows.iter().find_map(|w| {
+        let fullscreen = covers_monitor(w.rect, monitor) && !(w.zoomed && overhangs_monitor(w.rect, monitor));
+        (fullscreen || (w.zoomed && intersects_top_center(w.rect, monitor))).then_some((w, fullscreen))
+    })
+}
+
+fn monitor_is_fullscreen(monitor: RECT, windows: &[TopWindow], fg_rect: Option<RECT>, fg_monitor: Option<RECT>, shell_fullscreen: bool, other_monitor_fullscreen: bool) -> bool {
+    if let Some((_, fullscreen)) = deciding_window(monitor, windows) {
+        return fullscreen;
+    }
+    if !shell_fullscreen || other_monitor_fullscreen || fg_rect.is_some_and(|r| !is_empty(r)) {
+        return false;
+    }
+    fg_monitor.is_none_or(|on| on == monitor)
+}
+
+pub struct Snapshot {
+    fg: Option<(HWND, RECT)>,
+    fg_monitor: Option<RECT>,
+    windows: Vec<TopWindow>,
+    shell_fullscreen: bool,
+}
+
+impl Snapshot {
+    pub fn covering(&self, monitor: RECT) -> Option<HWND> {
+        deciding_window(monitor, &self.windows).filter(|(_, fullscreen)| *fullscreen).map(|(w, _)| w.hwnd)
     }
 }
 
-fn foreground_app(own: HWND) -> Option<(HWND, RECT)> {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == own || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return None;
-        }
-        if SHELL_CLASSES.contains(&class_name(fg).as_str()) {
-            return None;
-        }
-        let mut r = RECT::default();
-        GetWindowRect(fg, &mut r).ok().map(|_| (fg, r))
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok().map(|_| r)
+}
+
+fn is_app_window(hwnd: HWND, own: &[HWND]) -> bool {
+    !hwnd.is_invalid()
+        && !own.contains(&hwnd)
+        && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+        && !SHELL_CLASSES.contains(&class_name(hwnd).as_str())
+}
+
+fn is_maximized(hwnd: HWND, rect: RECT) -> bool {
+    let zoomed = |w: HWND| unsafe { IsZoomed(w) }.as_bool();
+    let lies_over = |owner: &HWND| zoomed(*owner) && window_rect(*owner) == Some(rect);
+    zoomed(hwnd) || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| lies_over(&owner))
+}
+
+fn is_overlay(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    style & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, size_of::<u32>() as u32) }.is_ok() && cloaked != 0
+}
+
+const WALK_MAX: usize = 4096;
+
+fn windows_top_to_bottom() -> impl Iterator<Item = HWND> {
+    let top = unsafe { GetTopWindow(None) }.ok();
+    std::iter::successors(top, |w| unsafe { GetWindow(*w, GW_HWNDNEXT) }.ok()).take_while(|w| !w.is_invalid()).take(WALK_MAX)
+}
+
+pub fn snapshot(own: &[HWND]) -> Snapshot {
+    let front = Some(unsafe { GetForegroundWindow() }).filter(|fg| is_app_window(*fg, own));
+    let windows = windows_top_to_bottom()
+        .filter(|w| is_app_window(*w, own) && (front == Some(*w) || !is_overlay(*w)) && !is_cloaked(*w))
+        .filter_map(|hwnd| {
+            let rect = window_rect(hwnd).filter(|r| !is_empty(*r))?;
+            Some(TopWindow { hwnd, rect, zoomed: is_maximized(hwnd, rect) })
+        })
+        .collect();
+    Snapshot {
+        fg: front.and_then(|fg| Some((fg, window_rect(fg)?))),
+        fg_monitor: front.and_then(|fg| crate::monitor::handle_rect(unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) })),
+        windows,
+        shell_fullscreen: shell_says_fullscreen(),
     }
 }
 
-pub fn check(own: HWND, center_x: i32, monitor: RECT, scale: f32, pill_w: f32, sample: bool, last: &mut Option<(isize, RECT)>) -> Check {
-    let front = foreground_app(own);
-    let overhangs = front.is_some_and(|(fg, r)| unsafe { IsZoomed(fg) }.as_bool() && overhangs_monitor(r, monitor));
-    if !overhangs && fullscreen_for_monitor(shell_says_fullscreen(), front.map(|(_, r)| r), monitor) {
+pub fn check(snap: &Snapshot, center_x: i32, monitor: RECT, scale: f32, pill_w: f32, sample: bool, last: &mut Option<(isize, RECT)>, other_fullscreen: bool) -> Check {
+    if monitor_is_fullscreen(monitor, &snap.windows, snap.fg.map(|(_, r)| r), snap.fg_monitor, snap.shell_fullscreen, other_fullscreen) {
         return Check::Fullscreen;
     }
-    let Some((fg, r)) = front else { return Check::Busy(false) };
+    let Some((fg, r)) = snap.fg else { return Check::Busy(false) };
     let seen = Some((fg.0 as isize, r));
     let still = *last == seen;
     *last = seen;
@@ -224,8 +301,8 @@ fn reaches_pill(r: RECT, center_x: i32, top: i32, scale: f32, pill_w: f32) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{always_busy, body_half, clip_span, covers_monitor, fullscreen_for_monitor, is_empty_title, overhangs_monitor, reaches_pill, HTCAPTION};
-    use windows::Win32::Foundation::RECT;
+    use super::{always_busy, body_half, clip_span, covers_monitor, deciding_window, is_empty_title, monitor_is_fullscreen, overhangs_monitor, reaches_pill, TopWindow, HTCAPTION};
+    use windows::Win32::Foundation::{HWND, RECT};
 
     #[test]
     fn uwp_and_office_titlebars_always_shrink_the_notch() {
@@ -274,21 +351,81 @@ mod tests {
         assert!(!above(rect(0, 0, 1920, 1080)), "a window on the monitor below");
     }
 
+    const MAIN: RECT = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+    const SIDE: RECT = RECT { left: -2560, top: 313, right: 0, bottom: 1753 };
+
+    fn window(rect: RECT) -> TopWindow {
+        TopWindow { hwnd: HWND::default(), rect, zoomed: false }
+    }
+
+    fn maximized(rect: RECT) -> TopWindow {
+        TopWindow { zoomed: true, ..window(rect) }
+    }
+
+    fn fullscreen(monitor: RECT, windows: &[TopWindow], shell: bool) -> bool {
+        let other = if monitor == MAIN { SIDE } else { MAIN };
+        let front = windows.first().map(|w| w.rect);
+        monitor_is_fullscreen(monitor, windows, front, None, shell, deciding_window(other, windows).is_some_and(|d| d.1))
+    }
+
     #[test]
-    fn only_a_fullscreen_window_on_the_chosen_monitor_hides_the_notch() {
-        let (main, side) = (rect(0, 0, 3840, 2160), rect(-2560, 313, 0, 1753));
+    fn a_fullscreen_window_hides_only_the_notch_on_its_own_monitor() {
         for shell in [false, true] {
-            for (chosen, other) in [(main, side), (side, main)] {
-                assert!(fullscreen_for_monitor(shell, Some(chosen), chosen), "fullscreen on the chosen monitor, shell {shell}");
-                assert!(!fullscreen_for_monitor(shell, Some(other), chosen), "fullscreen on the other monitor, shell {shell}");
+            for (on, other) in [(MAIN, SIDE), (SIDE, MAIN)] {
+                assert!(fullscreen(on, &[window(on)], shell), "on this monitor, shell {shell}");
+                assert!(!fullscreen(other, &[window(on)], shell), "on the other monitor, shell {shell}");
             }
-            assert!(!fullscreen_for_monitor(shell, Some(rect(-2000, 400, -800, 1200)), side), "a normal window, shell {shell}");
-            assert!(fullscreen_for_monitor(shell, Some(rect(-2560, 0, 3840, 2160)), side), "a window over both monitors, shell {shell}");
+            assert!(!fullscreen(SIDE, &[window(rect(-2000, 400, -800, 1200))], shell), "a normal window, shell {shell}");
+            for monitor in [MAIN, SIDE] {
+                assert!(fullscreen(monitor, &[window(rect(-2560, 0, 3840, 2160))], shell), "a window over both monitors, shell {shell}");
+            }
         }
+    }
+
+    #[test]
+    fn a_film_on_one_monitor_stays_fullscreen_while_the_user_works_on_the_other() {
+        let work = [window(rect(200, 200, 1800, 1400)), maximized(rect(-8, -8, 3848, 2120)), window(SIDE)];
+        for shell in [false, true] {
+            assert!(fullscreen(SIDE, &work, shell), "the film is not the foreground window, shell {shell}");
+            assert!(!fullscreen(MAIN, &work, shell), "shell {shell}");
+        }
+    }
+
+    #[test]
+    fn a_fullscreen_window_under_a_maximized_one_no_longer_counts() {
+        let over_the_film = maximized(rect(-2568, 305, 8, 1713));
+        assert!(!fullscreen(SIDE, &[over_the_film, window(SIDE)], false));
+        assert!(fullscreen(SIDE, &[window(SIDE), over_the_film], false), "the film in front of it does");
+        assert!(fullscreen(SIDE, &[window(rect(-2000, 400, -800, 1200)), window(SIDE)], false), "a small window over the film does not end it");
+        assert!(fullscreen(SIDE, &[maximized(rect(-8, -8, 3848, 2120)), window(SIDE)], false), "nor does one maximized on the other monitor");
+        assert!(fullscreen(SIDE, &[maximized(SIDE)], false), "maximized but as large as the monitor: a browser in fullscreen");
+        assert!(!fullscreen(SIDE, &[maximized(rect(-2568, 305, 8, 1761))], false), "maximized without a taskbar sticks out");
+    }
+
+    #[test]
+    fn a_layer_an_app_lays_over_its_maximized_window_is_no_fullscreen_window() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let open = |style, r: RECT, owner| unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), super::w!("STATIC"), None, style, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, None, None, None) }.unwrap();
+        let app = open(WS_POPUP | WS_MAXIMIZE, MAIN, None);
+        let app_rect = super::window_rect(app).unwrap();
+        let (layer, dialog) = (open(WS_POPUP, app_rect, Some(app)), open(WS_POPUP, rect(200, 200, 900, 700), Some(app)));
+        let maximized = |w| super::is_maximized(w, super::window_rect(w).unwrap());
+        let found = (maximized(app), maximized(layer), maximized(dialog));
+        unsafe { DestroyWindow(app).unwrap() };
+        assert_eq!(found, (true, true, false));
+    }
+
+    #[test]
+    fn the_shell_is_believed_only_for_a_monitor_no_window_explains() {
+        let hidden = |monitor, fg_rect, fg_monitor, shell, other| monitor_is_fullscreen(monitor, &[], fg_rect, fg_monitor, shell, other);
         for unknown in [None, Some(RECT::default()), Some(rect(10, 10, 10, 500))] {
-            assert!(fullscreen_for_monitor(true, unknown, side), "no window to judge by: the shell is believed");
-            assert!(!fullscreen_for_monitor(false, unknown, side));
+            assert!(hidden(SIDE, unknown, None, true, false), "nothing to judge by");
+            assert!(!hidden(SIDE, unknown, None, false, false));
+            assert!(hidden(SIDE, unknown, Some(SIDE), true, false), "the foreground app is on this monitor");
+            assert!(!hidden(MAIN, unknown, Some(SIDE), true, false), "it is on the other one");
+            assert!(!hidden(MAIN, unknown, None, true, true), "the other monitor explains the answer");
         }
+        assert!(!hidden(SIDE, Some(rect(-2000, 400, -800, 1200)), Some(SIDE), true, false), "a normal window is in front");
     }
 
     #[test]
@@ -316,5 +453,20 @@ mod tests {
         assert_eq!(clip_span(900, 1020, 1000, 1100), Some((1002, 1020)), "only a sliver");
         assert_eq!(clip_span(900, 1020, 1100, 1900), None, "window entirely beside the pill");
         assert_eq!(clip_span(900, 903, 0, 1920), None, "too narrow to tell anything");
+    }
+
+    #[test]
+    #[ignore]
+    fn every_connected_monitor_is_checked_for_fullscreen_windows() {
+        unsafe { let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+        let asked = std::time::Instant::now();
+        let snap = super::snapshot(&[]);
+        println!("{} windows in {:?}, foreground {:?} on {:?}", snap.windows.len(), asked.elapsed(), snap.fg.map(|(fg, _)| super::class_name(fg)), snap.fg_monitor);
+        for w in &snap.windows {
+            println!("  {} {:?} zoomed {}", super::class_name(w.hwnd), w.rect, w.zoomed);
+        }
+        for m in crate::monitor::enumerate() {
+            println!("{}: covered by {:?}", m.label(), snap.covering(m.rect).map(super::class_name));
+        }
     }
 }

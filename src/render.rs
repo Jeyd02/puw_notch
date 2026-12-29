@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU8, Ordering};
 use std::time::Instant;
 
 use crate::anim::{self, ease_out, ease_out_back, PageMorph};
@@ -477,16 +477,7 @@ const CARD_GAP: f32 = 8.0;
 fn card_bottom(panel_h: f32) -> f32 {
     panel_h - 28.0
 }
-static NAV_OPEN: AtomicBool = AtomicBool::new(false);
 pub const NAV_EXTRA: f32 = 15.0;
-
-pub fn set_nav_open(open: bool) {
-    NAV_OPEN.store(open, Ordering::Relaxed);
-}
-
-pub fn nav_open() -> bool {
-    NAV_OPEN.load(Ordering::Relaxed)
-}
 
 fn nav_icon(page: Page) -> &'static str {
     match page {
@@ -571,7 +562,7 @@ fn setting_rows(card: Card) -> &'static [(Setting, bool)] {
     }
 }
 
-pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool) -> Vec<(Button, D2D_RECT_F)> {
+pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool) -> Vec<(Button, D2D_RECT_F)> {
     let panel_h = panel_size(page)[1];
     let wide = wide && page == Page::Music;
     let w = panel_size(page)[0] + if wide { LYRICS_EXTRA_W } else { 0.0 };
@@ -690,7 +681,7 @@ pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize,
         }
         Page::LocalSend => out.extend(localsend_page::buttons(&r, cl, cw, rows, scroll)),
     }
-    if nav_open() {
+    if nav_open {
         out.extend(nav_cells(cx, scale, panel_h).into_iter().map(|(p, b)| (Button::GoPage(p), b)));
     } else {
         out.push((Button::Dots, dots_zone(cx, scale, panel_h)));
@@ -707,8 +698,8 @@ pub fn seek_at(cx: f32, scale: f32, x: f32, duration: u64, wide: bool) -> u64 {
     (((x - r.left) / (r.right - r.left)).clamp(0.0, 1.0) as f64 * duration as f64) as u64
 }
 
-pub fn hit_button(cx: f32, scale: f32, x: f32, y: f32, track: Option<&Track>, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool) -> Option<Button> {
-    page_buttons(cx, scale, page, rows, scroll, settings, wide).into_iter().find(|(b, r)| b.enabled(track)
+pub fn hit_button(cx: f32, scale: f32, x: f32, y: f32, track: Option<&Track>, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool) -> Option<Button> {
+    page_buttons(cx, scale, page, rows, scroll, settings, wide, nav_open).into_iter().find(|(b, r)| b.enabled(track)
         && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(|(b, _)| b)
 }
 
@@ -1148,6 +1139,7 @@ pub struct Renderer {
     pub localsend: crate::localsend::Snapshot,
     pub usage_tab: usize,
     pub close_hot: bool,
+    pub nav_open: bool,
     pub banner_prev: Option<Toast>,
     pub banner_swap: f32,
     pub banner_queued: usize,
@@ -1190,6 +1182,7 @@ pub struct Renderer {
     halo_pass: Option<halo_pass::HaloPass>,
     halo_box: (i32, i32, i32, i32),
     round: ID2D1StrokeStyle,
+    remade_at: Option<Instant>,
 }
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -1454,6 +1447,7 @@ fn layer_desc(w: i32, h: i32, waitable: bool) -> DXGI_SWAP_CHAIN_DESC1 {
 const PIXELS: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
 
 const NOTCH_GPU_PRIORITY: i32 = 7;
+const REMAKE_GAP: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn gpu_device(factory: &ID2D1Factory) -> Result<(ID3D11Device, ID2D1DeviceContext, ID2D1RenderTarget)> {
     unsafe {
@@ -1489,10 +1483,10 @@ impl Renderer {
                 startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND,
                 lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 1.0, dashStyle: D2D1_DASH_STYLE_SOLID, dashOffset: 0.0,
             }, None)?;
-            Ok(Renderer { factory, d3d, ctx, rt, dw, wic, surface: None, liquid: None, liquid_failed: false, liquid_drawn: false, liquid_lp: None, ink_settled: false, last_canvas: (0, 0, 0, 0), w: 0, h: 0, placed: (0, 0, 0, 0), notch_area: (0, 0, 0, 0), shift: 0, region: (0, 0, 0, 0), bubble_at: None, bubble_ink: 1.0, bubble_white: true, body_ink: 1.0, body_white: true, ink_at: Instant::now(), ink_now: std::cell::Cell::new(1.0), moving: false, usage: Default::default(), localsend: Default::default(), usage_tab: 0, close_hot: false, banner_prev: None, banner_swap: 1.0, banner_queued: 0, style: notch::Style::Ears, glass: true, glass_style: notch::GlassStyle::Raised, theme: notch::Theme::System, glass_tint: glass::DEFAULT_GLASS_TINT, glass_blur: glass::DEFAULT_GLASS_BLUR, system_light: false,
+            Ok(Renderer { factory, d3d, ctx, rt, dw, wic, surface: None, liquid: None, liquid_failed: false, liquid_drawn: false, liquid_lp: None, ink_settled: false, last_canvas: (0, 0, 0, 0), w: 0, h: 0, placed: (0, 0, 0, 0), notch_area: (0, 0, 0, 0), shift: 0, region: (0, 0, 0, 0), bubble_at: None, bubble_ink: 1.0, bubble_white: true, body_ink: 1.0, body_white: true, ink_at: Instant::now(), ink_now: std::cell::Cell::new(1.0), moving: false, usage: Default::default(), localsend: Default::default(), usage_tab: 0, close_hot: false, nav_open: false, banner_prev: None, banner_swap: 1.0, banner_queued: 0, style: notch::Style::Ears, glass: true, glass_style: notch::GlassStyle::Raised, theme: notch::Theme::System, glass_tint: glass::DEFAULT_GLASS_TINT, glass_blur: glass::DEFAULT_GLASS_BLUR, system_light: false,
                 owner: Owner::Pill,
                 #[cfg(test)] grab: false, #[cfg(test)] grabbed: Vec::new(), #[cfg(test)] inline_halos: false,
-                fonts: None, cover: None, cover_fade: None, cover_shadow: None, aurora_rts: RefCell::new(None), glow: (GLOW_NEUTRAL, 0.0, Instant::now()), bars: 0.0, task_switch: None, slow_frames: false, line_geoms: HashMap::new(), lyric_heights: None, lyric_motion: lyrics::Motion::default(), app_icons: HashMap::new(), img_order: VecDeque::new(), icon_loader: IconLoader::start(), morphs: RefCell::new(HashMap::new()), sun_seen: std::cell::Cell::new(None), halos: RefCell::new(Vec::new()), halo_later: std::cell::Cell::new(false), halo_lit: false, halo_shown: Instant::now(), ring: RefCell::new(None), ring_later: std::cell::Cell::new(false), halo_pass: None, halo_box: (0, 0, 0, 0), round })
+                fonts: None, cover: None, cover_fade: None, cover_shadow: None, aurora_rts: RefCell::new(None), glow: (GLOW_NEUTRAL, 0.0, Instant::now()), bars: 0.0, task_switch: None, slow_frames: false, line_geoms: HashMap::new(), lyric_heights: None, lyric_motion: lyrics::Motion::default(), app_icons: HashMap::new(), img_order: VecDeque::new(), icon_loader: IconLoader::start(), morphs: RefCell::new(HashMap::new()), sun_seen: std::cell::Cell::new(None), halos: RefCell::new(Vec::new()), halo_later: std::cell::Cell::new(false), halo_lit: false, halo_shown: Instant::now(), ring: RefCell::new(None), ring_later: std::cell::Cell::new(false), halo_pass: None, halo_box: (0, 0, 0, 0), round, remade_at: None })
         }
     }
 
@@ -1629,6 +1623,20 @@ impl Renderer {
         }
         self.liquid_drawn = false;
         self.liquid_lp = None;
+    }
+
+    pub fn restore_liquid_affinity(&mut self, hwnd: HWND) {
+        if let Some(pass) = self.liquid.as_mut() {
+            pass.restore_affinity(hwnd);
+        }
+    }
+
+    pub fn drop_surface(&mut self) {
+        unsafe { self.ctx.SetTarget(None) };
+        self.liquid = None;
+        self.liquid_drawn = false;
+        self.liquid_lp = None;
+        self.surface = None;
     }
 
     pub fn liquid_wait_ms(&self, now: Instant, default_ms: u32) -> u32 {
@@ -2057,12 +2065,8 @@ impl Renderer {
         }
     }
 
-    pub fn light(&self) -> bool {
-        match self.theme {
-            notch::Theme::Light => true,
-            notch::Theme::Dark => false,
-            notch::Theme::System => self.system_light,
-        }
+    fn light(&self) -> bool {
+        self.theme.light(self.system_light)
     }
 
     fn in_own_colours<R>(&self, draw: impl FnOnce() -> R) -> R {
@@ -2350,12 +2354,10 @@ impl Renderer {
     pub fn present(&mut self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32, scale: f32, v: &View) -> Result<bool> {
         match self.present_frame(hwnd, x, y, w, h, scale, v) {
             Err(e) => {
-                static LAST_MS: AtomicU64 = AtomicU64::new(0);
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                if now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) < 1000 {
+                if self.remade_at.is_some_and(|at| at.elapsed() < REMAKE_GAP) {
                     return Err(e);
                 }
-                LAST_MS.store(now, Ordering::Relaxed);
+                self.remade_at = Some(Instant::now());
                 self.lose_device(&format!("draw failed: {e} ({:?})", e.code()))?;
                 Ok(true)
             }
@@ -2894,7 +2896,7 @@ impl Renderer {
             let rim = if liquid_rendered { RIM_SHADOW * s } else { 0.0 };
             let reach = reach.max(rim);
             let reach_below = if open > 0.0 { reach } else { CLOSED_MARGIN_BELOW * s };
-            let nh_hit = if nav_open() && v.mode == Mode::Expanded { nh.max((panel_size(v.page)[1] + NAV_EXTRA) * s) } else { nh };
+            let nh_hit = if self.nav_open && v.mode == Mode::Expanded { nh.max((panel_size(v.page)[1] + NAV_EXTRA) * s) } else { nh };
             let (right, bottom) = match bubble_c {
                 Some((bx, by, rx, ry)) => ((r + ear + reach).max(bx + rx + rim.max(1.0)), (gy + nh_hit + reach_below).max(gy + by + ry + rim.max(1.0))),
                 None => (r + ear + reach, gy + nh_hit + reach_below),
@@ -2962,7 +2964,7 @@ mod tests {
     #[test]
     fn the_focus_page_buttons_do_not_overlap_and_the_whole_strip_is_hittable() {
         let (cx, scale) = (300.0, 1.0);
-        let list = page_buttons(cx, scale, Page::Focus, 0, 0, None, false);
+        let list = page_buttons(cx, scale, Page::Focus, 0, 0, None, false, false);
         assert_eq!(list.iter().filter(|(b, _)| matches!(b, Button::FocusMode(_) | Button::FocusPlay | Button::FocusReset | Button::FocusSkip | Button::FocusSeg(_))).count(), 3 + 3 + 8);
         let overlap = |a: &D2D_RECT_F, b: &D2D_RECT_F| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
         let ones: Vec<_> = list.iter().filter(|(b, _)| matches!(b, Button::FocusMode(_) | Button::FocusPlay | Button::FocusReset | Button::FocusSkip)).collect();
@@ -2974,7 +2976,7 @@ mod tests {
         let mid = |b: Button| list.iter().find(|(x, _)| *x == b).map(|(_, r)| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0)).unwrap();
         for b in [Button::FocusPlay, Button::FocusReset, Button::FocusSkip, Button::FocusMode(focus::Kind::Long), Button::FocusSeg(0), Button::FocusSeg(7)] {
             let (x, y) = mid(b);
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Focus, 0, 0, None, false), Some(b));
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Focus, 0, 0, None, false, false), Some(b));
         }
         let segs = focus_segments(392.0);
         assert!(((segs[7].1 - segs[7].0) / (segs[1].1 - segs[1].0) - 3.0).abs() < 0.01);
@@ -3168,19 +3170,19 @@ mod tests {
 
     #[test]
     fn the_sun_chip_sits_beside_the_unit_capsule_and_the_x_without_touching_them() {
-        let list = page_buttons(300.0, 1.0, Page::Weather, 1, 0, None, false);
+        let list = page_buttons(300.0, 1.0, Page::Weather, 1, 0, None, false, false);
         let rect_of = |b: Button| list.iter().find(|(x, _)| *x == b).map(|(_, r)| *r).unwrap();
         let (sun, c, f, off) = (rect_of(Button::SunToggle), rect_of(Button::Unit(weather::Unit::C)), rect_of(Button::Unit(weather::Unit::F)), rect_of(Button::CityOff));
         assert!(sun.right < c.left && f.right < off.left, "left of the capsule, which is left of the x");
         assert!((sun.top - c.top).abs() < 0.01 && (sun.bottom - c.bottom).abs() < 0.01, "level with the unit chips");
         let (x, y) = ((sun.left + sun.right) / 2.0, (sun.top + sun.bottom) / 2.0);
-        assert_eq!(hit_button(300.0, 1.0, x, y, None, Page::Weather, 1, 0, None, false), Some(Button::SunToggle));
-        assert!(page_buttons(300.0, 1.0, Page::Weather, 0, 0, None, false).iter().all(|(b, _)| *b != Button::SunToggle), "no chip before there is a city");
+        assert_eq!(hit_button(300.0, 1.0, x, y, None, Page::Weather, 1, 0, None, false, false), Some(Button::SunToggle));
+        assert!(page_buttons(300.0, 1.0, Page::Weather, 0, 0, None, false, false).iter().all(|(b, _)| *b != Button::SunToggle), "no chip before there is a city");
     }
 
     #[test]
     fn the_city_search_row_exists_only_while_there_is_no_city() {
-        let has_input = |rows| page_buttons(300.0, 1.0, Page::Weather, rows, 0, None, false).iter().any(|(b, _)| *b == Button::ListInput);
+        let has_input = |rows| page_buttons(300.0, 1.0, Page::Weather, rows, 0, None, false, false).iter().any(|(b, _)| *b == Button::ListInput);
         assert!(has_input(0), "no city yet: the row to type one");
         assert!(!has_input(1), "a city is shown: the row would sit under its name");
     }
@@ -3233,7 +3235,6 @@ mod tests {
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!("Nav glide"), WS_POPUP, 0, 0, w, h, None, None, None, None).unwrap();
             let (wx, health, idle_focus) = (weather::State::default(), Health::default(), Focus::default());
             let ph = panel_size(Page::Todo)[1];
-            set_nav_open(true);
             macro_rules! view { ($morph:expr) => { View { mode: Mode::Expanded, size: [480.0, ph + NAV_EXTRA, 28.0], time: "20:49", date: "T2, 26/10",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Todo,
                 morph: $morph, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
@@ -3245,6 +3246,7 @@ mod tests {
             let lit_in_gap = |t: Option<f32>| {
                 let mut renderer = Renderer::new().unwrap();
                 renderer.grab = true;
+                renderer.nav_open = true;
                 for _ in 0..4 {
                     renderer.present(hwnd, 0, 0, w, h, 1.0, &view!(t.map(|t| PageMorph::start(None, Page::Music, Page::Todo, 1).at(t)))).unwrap();
                 }
@@ -3255,7 +3257,6 @@ mod tests {
             assert!(!lit_in_gap(Some(0.0)), "just starting: still on the old cell");
             assert!(lit_in_gap(Some(0.5)), "half way: the square is passing through the gap");
             assert!(!lit_in_gap(Some(1.0)), "arrived: on the new cell");
-            set_nav_open(false);
             DestroyWindow(hwnd).unwrap();
         }
     }
@@ -3279,8 +3280,8 @@ mod tests {
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
                 focus: &idle_focus, health: HealthView { h: &health, now: 0, minute_of_day: 0, settings: None } } }; }
             let frame = |open: bool, wx: &weather::State| {
-                set_nav_open(open);
                 let mut renderer = Renderer::new().unwrap();
+                renderer.nav_open = open;
                 renderer.grab = true;
                 renderer.glass = false;
                 for _ in 0..4 {
@@ -3291,7 +3292,6 @@ mod tests {
             let (with, without) = (state(Some(202611050813)), state(None));
             assert!(frame(true, &with) == frame(true, &without), "the credit text lies under the page icons");
             assert!(frame(false, &with) != frame(false, &without), "the credit shows when the row is closed");
-            set_nav_open(false);
             DestroyWindow(hwnd).unwrap();
         }
     }
@@ -3469,6 +3469,36 @@ mod tests {
                 assert!(changed.iter().all(|x| *x > left + 140), "sun {sun}: the weather icon and the temperature stay as they are");
             }
             DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_released_surface_lets_its_window_go_and_the_next_window_can_be_drawn() {
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let (health, idle_focus, wx) = (Health::default(), Focus::default(), weather::State::default());
+            let view = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), time: "14:00", date: "T5, 05/11",
+                battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Music,
+                morph: None, todos: &[], notes: &[], weather: &wx, page_age: 5.0, chart_age: 5.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
+                list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
+                focus: &idle_focus, health: HealthView { h: &health, now: 0, minute_of_day: 14 * 60, settings: None } };
+            for (glass, style) in [(false, notch::GlassStyle::Raised), (true, notch::GlassStyle::Raised), (true, notch::GlassStyle::Liquid)] {
+                let mut r = Renderer::new().unwrap();
+                (r.glass, r.glass_style) = (glass, style);
+                for _ in 0..2 {
+                    let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!("Release"), WS_POPUP, 0, 0, 400, 200, None, None, None, None).unwrap();
+                    r.present(hwnd, 0, 0, 400, 200, 1.0, &view).unwrap();
+                    assert!(r.surface.is_some());
+                    r.restore_liquid_affinity(hwnd);
+                    let mut affinity = u32::MAX;
+                    GetWindowDisplayAffinity(hwnd, &mut affinity).unwrap();
+                    assert_eq!(affinity, WDA_NONE.0, "visible to capture again, {style:?}");
+                    r.drop_surface();
+                    assert!(r.surface.is_none() && r.liquid.is_none() && r.frame_waitable().is_none());
+                    DestroyWindow(hwnd).unwrap();
+                }
+            }
         }
     }
 
@@ -3889,12 +3919,12 @@ mod tests {
             assert_eq!(seek_at(cx, scale, seek.right + 100.0, track.duration_ms, false), 120_000);
             assert_eq!(seek_at(cx, scale, (seek.left + seek.right) / 2.0, track.duration_ms, false), 60_000);
             let (px, py) = mid(play);
-            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false), Some(Button::PlayPause));
-            assert_eq!(hit_button(cx, scale, mid(prev).0, mid(prev).1, Some(&track), Page::Music, 0, 0, None, false), Some(Button::Previous));
-            assert_eq!(hit_button(cx, scale, mid(next).0, mid(next).1, Some(&track), Page::Music, 0, 0, None, false), Some(Button::Next));
-            assert_eq!(hit_button(cx, scale, mid(seek).0, mid(seek).1, Some(&track), Page::Music, 0, 0, None, false), Some(Button::Seek));
-            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&track), Page::Music, 0, 0, None, false), Some(Button::Lyrics));
-            assert_eq!(hit_button(cx, scale, px, py, None, Page::Music, 0, 0, None, false), None);
+            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::PlayPause));
+            assert_eq!(hit_button(cx, scale, mid(prev).0, mid(prev).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Previous));
+            assert_eq!(hit_button(cx, scale, mid(next).0, mid(next).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Next));
+            assert_eq!(hit_button(cx, scale, mid(seek).0, mid(seek).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Seek));
+            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::Lyrics));
+            assert_eq!(hit_button(cx, scale, px, py, None, Page::Music, 0, 0, None, false, false), None);
             assert!(buttons(cx, scale, false).iter().all(|(_, r)| r.bottom <= dots_y(186.0) * scale));
             let left = cx - 240.0 * scale;
             let cover_right = left + (SIDE + COVER) * scale;
@@ -3902,13 +3932,13 @@ mod tests {
                 assert!(r.left > cover_right && r.right <= left + (480.0 - SIDE) * scale, "{r:?}");
             }
             assert!(shuffle.right <= prev.left && prev.right <= play.left && play.right <= next.left && next.right <= repeat.left && repeat.right <= lyr.left, "buttons must not overlap");
-            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&track), Page::Music, 0, 0, None, false), None);
+            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&track), Page::Music, 0, 0, None, false, false), None);
             let both = Track { can_shuffle: true, can_repeat: true, ..track.clone() };
-            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&both), Page::Music, 0, 0, None, false), Some(Button::Shuffle));
-            assert_eq!(hit_button(cx, scale, mid(repeat).0, mid(repeat).1, Some(&both), Page::Music, 0, 0, None, false), Some(Button::Repeat));
+            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&both), Page::Music, 0, 0, None, false, false), Some(Button::Shuffle));
+            assert_eq!(hit_button(cx, scale, mid(repeat).0, mid(repeat).1, Some(&both), Page::Music, 0, 0, None, false, false), Some(Button::Repeat));
             assert!(seek.bottom <= prev.top.min(play.top).min(lyr.top), "bar above the buttons");
             let bare = Track { lyrics: Arc::new(Vec::new()), ..track.clone() };
-            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&bare), Page::Music, 0, 0, None, false), None);
+            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&bare), Page::Music, 0, 0, None, false, false), None);
         }
     }
 
@@ -3920,8 +3950,8 @@ mod tests {
         for scale in [1.0, 1.5] {
             let cx = 265.0 * scale;
             let (x, y) = (cx + (-240.0 + SIDE + CLEAR_W / 2.0) * scale, (CLEAR_Y + CLEAR_H / 2.0) * scale);
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 2, 0, None, false), Some(Button::NotesClear));
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 0, 0, None, false), None, "nothing to clear: no button");
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 2, 0, None, false, false), Some(Button::NotesClear));
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 0, 0, None, false, false), None, "nothing to clear: no button");
         }
     }
 
@@ -3938,9 +3968,9 @@ mod tests {
             }
             let (_, play) = wide[2];
             let (px, py) = ((play.left + play.right) / 2.0, (play.top + play.bottom) / 2.0);
-            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, true), Some(Button::PlayPause));
-            assert_ne!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false), Some(Button::PlayPause), "the old place is no longer the button");
-            let has_arrows = |wide| page_buttons(cx, scale, Page::Music, 0, 0, None, wide).iter().any(|(b, _)| matches!(b, Button::PagePrev | Button::PageNext));
+            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, true, false), Some(Button::PlayPause));
+            assert_ne!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false), Some(Button::PlayPause), "the old place is no longer the button");
+            let has_arrows = |wide| page_buttons(cx, scale, Page::Music, 0, 0, None, wide, false).iter().any(|(b, _)| matches!(b, Button::PagePrev | Button::PageNext));
             assert!(!has_arrows(true));
             assert!(has_arrows(false));
         }
@@ -4243,7 +4273,7 @@ mod tests {
     fn the_usage_tabs_share_the_content_width_evenly() {
         for mask in [0b111, 0b101, 0b010] {
             set_usage_apps(mask);
-            let tabs: Vec<D2D_RECT_F> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false).into_iter().filter(|(b, _)| matches!(b, Button::UsageTab(_))).map(|(_, r)| r).collect();
+            let tabs: Vec<D2D_RECT_F> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false).into_iter().filter(|(b, _)| matches!(b, Button::UsageTab(_))).map(|(_, r)| r).collect();
             set_usage_apps(0b111);
             let (first, last) = (tabs[0], tabs[tabs.len() - 1]);
             assert!((last.right - first.left - (panel_size(Page::Usage)[0] - 2.0 * SIDE)).abs() < 0.01, "row spans the content width");
@@ -4255,7 +4285,7 @@ mod tests {
     fn only_the_apps_found_get_a_tab() {
         let tabs = |mask| {
             set_usage_apps(mask);
-            let found: Vec<Button> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false).into_iter().map(|(b, _)| b).filter(|b| matches!(b, Button::UsageTab(_))).collect();
+            let found: Vec<Button> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false).into_iter().map(|(b, _)| b).filter(|b| matches!(b, Button::UsageTab(_))).collect();
             set_usage_apps(0b111);
             found
         };
@@ -4574,7 +4604,6 @@ mod tests {
                     size[0] += LYRICS_EXTRA_W;
                 }
                 let nav = name == "page-nav";
-                set_nav_open(nav);
                 if nav {
                     size[1] += NAV_EXTRA;
                 }
@@ -4586,6 +4615,7 @@ mod tests {
                     focus: if name.ends_with("-focus") { &running_focus } else { &Focus::default() }, health: HealthView { h: &health, now: 1_000_000, minute_of_day: 840, settings: None } };
                 let mut renderer = Renderer::new().unwrap();
                 renderer.grab = true;
+                renderer.nav_open = nav;
                 if name == "page-localsend" {
                     use crate::localsend::{Device, DeviceType, Snapshot};
                     let now = Instant::now();
