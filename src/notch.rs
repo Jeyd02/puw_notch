@@ -125,6 +125,41 @@ impl GlassStyle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HudSize {
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl HudSize {
+    pub fn factor(self) -> f32 {
+        match self {
+            HudSize::Normal => 1.0,
+            HudSize::Large => 1.25,
+            HudSize::ExtraLarge => 1.5,
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            HudSize::Normal => "normal",
+            HudSize::Large => "large",
+            HudSize::ExtraLarge => "xl",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<HudSize> {
+        match tag.to_ascii_lowercase().as_str() {
+            "normal" | "100" => Some(HudSize::Normal),
+            "large" | "125" => Some(HudSize::Large),
+            "xl" | "extra_large" | "150" => Some(HudSize::ExtraLarge),
+            _ => None,
+        }
+    }
+}
+
 const PILL_GAP: f32 = 6.0;
 
 impl Style {
@@ -729,6 +764,19 @@ mod tests {
         assert_eq!(alert_size(9), alert_size(BANNER_MAX_LINES as u8), "longer text ends with ... instead");
         assert_eq!(alert_size(0), target(Mode::Alert, false), "status banner (volume, brightness) keeps its size");
         assert!(alert_size(4)[1] < MAX_H);
+    }
+
+    #[test]
+    fn hud_sizes_grow_in_steps_and_their_tags_round_trip() {
+        let sizes = [HudSize::Normal, HudSize::Large, HudSize::ExtraLarge];
+        assert_eq!(sizes.map(HudSize::factor), [1.0, 1.25, 1.5]);
+        assert_eq!(HudSize::default(), HudSize::Normal);
+        for size in sizes {
+            assert_eq!(HudSize::from_tag(size.tag()), Some(size));
+            assert_eq!(HudSize::from_tag(&size.tag().to_ascii_uppercase()), Some(size));
+        }
+        assert_eq!(["100", "125", "150", "Extra_Large"].map(HudSize::from_tag), [Some(HudSize::Normal), Some(HudSize::Large), Some(HudSize::ExtraLarge), Some(HudSize::ExtraLarge)]);
+        assert_eq!(["", "huge", "200"].map(HudSize::from_tag), [None; 3]);
     }
 
     #[test]

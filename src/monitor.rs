@@ -161,8 +161,13 @@ pub fn reuse_plan(open: &[&str], wanted: &[&str]) -> Vec<Option<usize>> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn window_bounds(rect: RECT, dpi: u32, max_w: f32, max_h: f32) -> (f32, (i32, i32, i32, i32)) {
-    let scale = dpi_scale(dpi);
+    window_bounds_scaled(rect, dpi, 1.0, max_w, max_h)
+}
+
+pub fn window_bounds_scaled(rect: RECT, dpi: u32, hud_scale: f32, max_w: f32, max_h: f32) -> (f32, (i32, i32, i32, i32)) {
+    let scale = dpi_scale(dpi) * hud_scale;
     let w = (max_w * scale).ceil() as i32;
     let h = (max_h * scale).ceil() as i32;
     (scale, (rect.left + (rect.right - rect.left - w) / 2, rect.top, w, h))
@@ -608,6 +613,19 @@ mod tests {
         assert_eq!(window_bounds(rect(0, -1080, 1920, 0), 144, 640.0, 300.0), (1.5, (480, -1080, 960, 450)));
         assert_eq!(window_bounds(rect(0, 0, 1920, 1080), 0, 640.0, 300.0).0, 1.0, "unknown DPI");
         assert_eq!(window_bounds(rect(0, 0, 1920, 1080), 120, 640.1, 300.1).1, (559, 0, 801, 376), "sizes round up");
+    }
+
+    #[test]
+    fn a_larger_hud_grows_the_window_and_keeps_it_centred_at_the_top() {
+        let primary = |hud: f32| window_bounds_scaled(rect(0, 0, 1920, 1080), 96, hud, 820.0, 330.0);
+        assert_eq!(primary(1.0), (1.0, (550, 0, 820, 330)));
+        assert_eq!(primary(1.25), (1.25, (447, 0, 1025, 413)));
+        assert_eq!(primary(1.5), (1.5, (345, 0, 1230, 495)));
+        let left = |hud: f32| window_bounds_scaled(rect(-2560, 313, 0, 1753), 144, hud, 820.0, 330.0);
+        assert_eq!(left(1.0), (1.5, (-1895, 313, 1230, 495)));
+        assert_eq!(left(1.25), (1.875, (-2049, 313, 1538, 619)), "on top of the scale of the monitor");
+        assert_eq!(left(1.5), (2.25, (-2203, 313, 1845, 743)));
+        assert_eq!(primary(1.0), window_bounds(rect(0, 0, 1920, 1080), 96, 820.0, 330.0));
     }
 
     #[test]

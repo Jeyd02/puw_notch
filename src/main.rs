@@ -184,6 +184,8 @@ struct App {
     windows: Vec<NotchWin>,
     look: Look,
     minimal: bool,
+    hud_size: notch::HudSize,
+    nav_always: bool,
     live: bool,
     work: OpenWork,
     monitor_choice: monitor::Choice,
@@ -306,7 +308,7 @@ impl App {
         for (on, kept) in wanted.iter().zip(kept) {
             let (w, changed) = match kept {
                 Some(mut w) => {
-                    let moved = w.place(on, reset_liquid);
+                    let moved = w.place(on, self.hud_size, reset_liquid);
                     (w, moved)
                 }
                 None => match self.open_window(on, alerting) {
@@ -335,7 +337,7 @@ impl App {
     }
 
     fn open_window(&self, on: &monitor::Monitor, alerting: bool) -> windows::core::Result<NotchWin> {
-        let mut w = NotchWin::open(on, &self.look, self.minimal)?;
+        let mut w = NotchWin::open(on, &self.look, self.minimal, self.hud_size)?;
         w.notch.set_live(self.live);
         w.renderer.localsend = self.localsend.snapshot();
         show_usage(&mut w, &self.usage.snapshot());
@@ -557,7 +559,7 @@ impl App {
         };
         if render::page_shown(page) {
             self.leave_editing(&[self.windows[at].hwnd]);
-            self.windows[at].open_page(page);
+            self.open_page(at, page);
         }
         self.kick(at);
         self.redraw_resting();
@@ -577,7 +579,7 @@ impl App {
     }
 
     fn settings(&self) -> system::Settings {
-        system::Settings { pages: render::pages_on(), minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone() }
+        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone() }
     }
 
     fn refresh_robot(&mut self) {
@@ -608,6 +610,8 @@ impl App {
         if w.notch.mode != Mode::Expanded {
             w.lyrics_open = false;
             w.renderer.nav_open = false;
+        } else if self.nav_always {
+            w.renderer.nav_open = true;
         }
         w.notch.set_wide(w.lyrics_wide());
         let [pw, ph] = render::panel_size(w.page);
@@ -697,6 +701,18 @@ impl App {
         }
     }
 
+    fn pin_nav(&mut self, at: usize) {
+        let w = &mut self.windows[at];
+        if self.nav_always && w.notch.mode == Mode::Expanded {
+            w.renderer.nav_open = true;
+        }
+    }
+
+    fn open_page(&mut self, at: usize, page: Page) {
+        self.windows[at].open_page(page);
+        self.pin_nav(at);
+    }
+
     fn set_nav(&mut self, at: usize, open: bool) {
         if std::mem::replace(&mut self.windows[at].renderer.nav_open, open) != open {
             system::log(if open { "page icons shown" } else { "page icons hidden" });
@@ -746,7 +762,7 @@ impl App {
             w.cancel_seek();
         }
         if files_welcome && w.seek_drag.is_none() && w.has_room() && w.cursor_inside() {
-            w.open_page(Page::LocalSend);
+            self.open_page(at, Page::LocalSend);
             self.kick(at);
             return;
         }
@@ -849,7 +865,7 @@ impl App {
             }
             None => {
                 if let Some(w) = self.windows.iter().find(|w| !w.hidden) {
-                    self.task_alert = task_alert::Alert::open(w.monitor, w.scale, pending);
+                    self.task_alert = task_alert::Alert::open(w.monitor, w.dpi_scale, pending);
                 }
             }
         }
@@ -1823,6 +1839,21 @@ impl App {
                 system::save_settings(self.settings());
                 self.kick_all();
             }
+            Action::HudSize(size) => {
+                if self.hud_size != size {
+                    self.hud_size = size;
+                    system::save_settings(self.settings());
+                    self.reconcile_monitors(true);
+                }
+            }
+            Action::NavAlways => {
+                self.nav_always = !self.nav_always;
+                system::save_settings(self.settings());
+                for w in self.windows.iter_mut().filter(|w| w.notch.mode == Mode::Expanded) {
+                    w.renderer.nav_open = self.nav_always;
+                }
+                self.kick_all();
+            }
             Action::NotchStyle(style) => self.change_look(|look| look.style = style),
             Action::Page(page) => {
                 let mask = settings_win::toggled_pages(render::pages_on(), page);
@@ -1940,7 +1971,9 @@ impl App {
             glass_blur: self.look.glass_blur,
             glass_alpha: render::glass_alpha(self.look.light(), self.look.glass_tint),
             style: self.look.style,
+            hud_size: self.hud_size,
             pages: render::pages_on(),
+            nav_always: self.nav_always,
             approve: self.approve.is_enabled(),
             volume_keys: status::taking_volume_keys(),
             activity: self.activity.enabled,
@@ -1969,7 +2002,7 @@ impl App {
             }
             self.settings_win = None;
         }
-        let shown_on = self.windows.first().map(|w| (w.monitor, w.scale));
+        let shown_on = self.windows.first().map(|w| (w.monitor, w.dpi_scale));
         let (rect, scale) = monitor::under_cursor(&self.monitors).map(|m| (m.rect, m.scale())).or(shown_on).unwrap_or_else(|| {
             let m = monitor::primary_fallback();
             (m.rect, m.scale())
@@ -1996,7 +2029,7 @@ impl App {
             other => {
                 self.hook_error = None;
                 self.apply_setting(other);
-                let flips = !matches!(other, settings_win::Action::Autostart | settings_win::Action::MonitorPrimary | settings_win::Action::MonitorAll | settings_win::Action::Monitor(_));
+                let flips = !matches!(other, settings_win::Action::HudSize(_) | settings_win::Action::Autostart | settings_win::Action::MonitorPrimary | settings_win::Action::MonitorAll | settings_win::Action::Monitor(_));
                 if self.hook_error.is_none() && flips {
                     if let Some(win) = &mut self.settings_win {
                         win.flipped(other);
@@ -2272,7 +2305,7 @@ impl App {
                     let asker = self.picker_from.take().and_then(|hwnd| self.window_at(hwnd)).filter(|at| !self.windows[*at].hidden);
                     if let Some(at) = asker.or_else(|| self.windows.iter().position(|w| !w.hidden)) {
                         self.leave_editing(&[self.windows[at].hwnd]);
-                        self.windows[at].open_page(Page::LocalSend);
+                        self.open_page(at, Page::LocalSend);
                     }
                 }
                 if let Some((title, body, open_dir)) = self.localsend.take_done_banner() {
@@ -2375,6 +2408,7 @@ impl App {
                     let inside = w.cursor_inside();
                     w.hover_in &= inside;
                     w.notch.on_dwell(inside);
+                    self.pin_nav(at);
                     self.kick(at);
                 }
                 T_CARET => {
@@ -2410,7 +2444,9 @@ impl App {
                 if hover != self.windows[at].hovered_button { self.windows[at].hovered_button = hover; self.redraw(at); }
                 if self.windows[at].notch.mode == Mode::Expanded {
                     let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px());
-                    if !self.windows[at].renderer.nav_open && hover == Some(Button::Dots) {
+                    if self.nav_always {
+                        self.set_nav(at, true);
+                    } else if !self.windows[at].renderer.nav_open && hover == Some(Button::Dots) {
                         self.set_nav(at, true);
                     } else if self.windows[at].renderer.nav_open && !render::in_nav_zone(self.windows[at].win.2 as f32 / 2.0, self.windows[at].scale, render::panel_size(self.windows[at].page)[1], x, y) {
                         self.set_nav(at, false);
@@ -2551,7 +2587,7 @@ impl App {
                 unsafe { DragFinish(hdrop) };
                 if !paths.is_empty() && render::page_shown(Page::LocalSend) {
                     self.leave_editing(&[self.windows[at].hwnd]);
-                    self.windows[at].open_page(Page::LocalSend);
+                    self.open_page(at, Page::LocalSend);
                     self.localsend.set_page_open(true);
                     self.localsend.queue_files(paths);
                     self.windows[at].renderer.localsend = self.localsend.snapshot();
@@ -3333,6 +3369,8 @@ fn run() -> windows::core::Result<()> {
             windows: Vec::new(),
             look: Look::of(&settings),
             minimal: settings.minimal,
+            hud_size: settings.hud_size,
+            nav_always: settings.nav_always,
             live: false,
             work: OpenWork::default(),
             monitor_choice: settings.monitor.clone(),
@@ -3993,7 +4031,10 @@ mod tests {
         }
     }
 
+    static NOTCH_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     unsafe fn with_notch_class(test: impl FnOnce()) {
+        let _alone = NOTCH_CLASS.lock().unwrap_or_else(|e| e.into_inner());
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -4021,8 +4062,8 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             with_notch_class(|| {
                 let look = Look::of(&system::Settings::default());
-                let mut main = NotchWin::open(&test_monitor("main", 0, 96), &look, false).unwrap();
-                let side = NotchWin::open(&test_monitor("side", -1920, 144), &look, true).unwrap();
+                let mut main = NotchWin::open(&test_monitor("main", 0, 96), &look, false, notch::HudSize::Normal).unwrap();
+                let side = NotchWin::open(&test_monitor("side", -1920, 144), &look, true, notch::HudSize::Normal).unwrap();
                 assert_eq!((main.scale, side.scale), (1.0, 1.5), "each has the scale of its own monitor");
                 assert!(side.win.0 < 0 && main.win.0 > 0);
 
@@ -4041,6 +4082,25 @@ mod tests {
                     drop(main);
                 });
                 assert!(!quit_was_asked(), "nor the last one, nor while the app is busy");
+            });
+        }
+    }
+
+    #[test]
+    fn the_hud_size_scales_the_notch_but_not_the_scale_kept_for_other_windows() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            with_notch_class(|| {
+                let on = test_monitor("side", -1920, 144);
+                let mut w = NotchWin::open(&on, &Look::of(&system::Settings::default()), false, notch::HudSize::Large).unwrap();
+                assert_eq!((w.dpi_scale, w.scale), (1.5, 1.875));
+                assert!(w.place(&on, notch::HudSize::ExtraLarge, false), "another size counts as a move");
+                assert_eq!((w.dpi_scale, w.scale, w.win.2), (1.5, 2.25, 1845));
+                assert!(!w.place(&on, notch::HudSize::ExtraLarge, false), "the same size does not");
+                APP.with(|app| {
+                    let _busy = app.borrow_mut();
+                    drop(w);
+                });
             });
         }
     }

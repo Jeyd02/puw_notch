@@ -216,11 +216,13 @@ pub struct Settings {
     pub robot: bool,
     pub volume_keys: bool,
     pub style: crate::notch::Style,
+    pub hud_size: crate::notch::HudSize,
     pub approve: bool,
     pub place: Option<Place>,
     pub unit: Option<crate::weather::Unit>,
     pub notes_cleared: i64,
     pub pages: u16,
+    pub nav_always: bool,
     pub sun_view: bool,
     pub activity: bool,
     pub glass: bool,
@@ -233,7 +235,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary }
+        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, nav_always: false, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary }
     }
 }
 
@@ -318,11 +320,13 @@ fn parse_settings_json(text: &str) -> Result<Settings, String> {
         robot: flag("robot", base.robot),
         volume_keys: flag("volume_keys", base.volume_keys),
         style: text("style").and_then(crate::notch::Style::from_tag).unwrap_or(base.style),
+        hud_size: text("hud_size").and_then(crate::notch::HudSize::from_tag).unwrap_or(base.hud_size),
         approve: flag("approve", base.approve),
         place: text("city").and_then(crate::weather::parse_place),
         unit: text("unit").and_then(crate::weather::Unit::from_tag),
         notes_cleared: number("notes_cleared").filter(|id| *id > 0).unwrap_or(base.notes_cleared),
         pages: number("pages").and_then(|n| u16::try_from(n).ok()).map(|mask| mask & ALL_PAGES).filter(|mask| *mask != 0).unwrap_or(base.pages),
+        nav_always: flag("nav_always", base.nav_always),
         sun_view: flag("sun_view", base.sun_view),
         activity: flag("activity", base.activity),
         glass: flag("glass", base.glass),
@@ -397,8 +401,10 @@ fn format_settings_json(s: &Settings) -> String {
     root.set("robot", J::Bool(s.robot));
     root.set("volume_keys", J::Bool(s.volume_keys));
     root.set("style", text(s.style.tag()));
+    root.set("hud_size", text(s.hud_size.tag()));
     root.set("approve", J::Bool(s.approve));
     root.set("pages", J::Num(s.pages.to_string()));
+    root.set("nav_always", J::Bool(s.nav_always));
     root.set("activity", J::Bool(s.activity));
     root.set("sun_view", J::Bool(s.sun_view));
     root.set("glass", J::Bool(s.glass));
@@ -666,7 +672,7 @@ mod tests {
 
     #[test]
     fn settings_file() {
-        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary });
+        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, nav_always: false, sun_view: false, activity: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary });
         assert!(!parse_settings("glass=0\n").glass && parse_settings("minimal=0\n").glass, "glass on unless turned off");
         assert_eq!(parse_settings("theme=light\n").theme, crate::notch::Theme::Light);
         assert_eq!(parse_settings("theme=nonsense\n").theme, crate::notch::Theme::System, "an unknown tone falls back to following Windows");
@@ -715,11 +721,13 @@ mod tests {
             robot: false,
             volume_keys: true,
             style: crate::notch::Style::Pill,
+            hud_size: crate::notch::HudSize::ExtraLarge,
             approve: false,
             place: Some(crate::weather::Place { name: "Huế".into(), lat: 16.4619, lon: 107.59546 }),
             unit: Some(crate::weather::Unit::F),
             notes_cleared: 42,
             pages: 5,
+            nav_always: true,
             sun_view: true,
             activity: true,
             glass: false,
@@ -778,7 +786,7 @@ mod tests {
 
     #[test]
     fn the_json_file_names_every_setting_and_leaves_out_unset_ones() {
-        let always = ["version", "minimal", "lang", "robot", "volume_keys", "style", "approve", "pages", "activity", "sun_view", "glass", "glass_style", "theme", "glass_tint", "glass_blur", "monitor"];
+        let always = ["version", "minimal", "lang", "robot", "volume_keys", "style", "hud_size", "approve", "pages", "nav_always", "activity", "sun_view", "glass", "glass_style", "theme", "glass_tint", "glass_blur", "monitor"];
         let keys = |s: &Settings| {
             let J::Obj(items) = json_of(s) else { panic!() };
             items.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
@@ -788,6 +796,8 @@ mod tests {
         let json = json_of(&Settings { glass_tint: 250, glass_blur: 101, ..changed_settings() });
         assert_eq!(json.get("version").and_then(J::num), Some("1"));
         assert_eq!(json.get("lang").and_then(J::str), Some("ja"));
+        assert_eq!(json.get("hud_size").and_then(J::str), Some("xl"));
+        assert_eq!(json.get("nav_always").and_then(J::bool), Some(true));
         assert_eq!(json.get("volume_keys").and_then(J::bool), Some(true));
         assert_eq!(json.get("glass_tint").and_then(J::num), Some("100"));
         assert_eq!(json.get("glass_blur").and_then(J::num), Some("100"));
@@ -799,12 +809,15 @@ mod tests {
         let read = |text: &str| parse_settings_json(text).unwrap();
         assert_eq!(read("{}"), Settings::default());
         assert_eq!(read(r#"{"minimal": true, "theme": "light", "later": [1]}"#), Settings { minimal: true, theme: crate::notch::Theme::Light, ..Settings::default() });
-        let wrong = r#"{"minimal": 1, "lang": "xx", "robot": "no", "style": "x", "approve": null, "pages": "5", "glass_style": 2, "theme": "x", "glass_tint": true, "glass_blur": "9", "monitor": 3, "city": "nowhere", "unit": "k", "notes_cleared": -4}"#;
+        let wrong = r#"{"minimal": 1, "lang": "xx", "robot": "no", "style": "x", "hud_size": "huge", "approve": null, "pages": "5", "nav_always": "yes", "glass_style": 2, "theme": "x", "glass_tint": true, "glass_blur": "9", "monitor": 3, "city": "nowhere", "unit": "k", "notes_cleared": -4}"#;
         assert_eq!(read(wrong), Settings::default());
         let far = read(r#"{"glass_tint": 250, "glass_blur": 99999, "pages": 0}"#);
         assert_eq!((far.glass_tint, far.glass_blur, far.pages), (100, 100, ALL_PAGES));
         for (raw, pages) in [("5", 5), ("65535", ALL_PAGES), ("1024", ALL_PAGES), ("70000", ALL_PAGES), ("-1", ALL_PAGES)] {
             assert_eq!(read(&format!(r#"{{"pages": {raw}}}"#)).pages, pages, "{raw}");
+        }
+        for (raw, hud_size) in [("large", crate::notch::HudSize::Large), (" XL ", crate::notch::HudSize::ExtraLarge), ("125", crate::notch::HudSize::Large)] {
+            assert_eq!(read(&format!(r#"{{"hud_size": "{raw}"}}"#)).hud_size, hud_size, "{raw}");
         }
         for (raw, monitor) in [
             (r#"" ALL ""#, Choice::All),

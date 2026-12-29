@@ -56,6 +56,7 @@ pub struct NotchWin {
     pub monitor_id: String,
     pub hwnd: HWND,
     pub monitor: RECT,
+    pub dpi_scale: f32,
     pub scale: f32,
     pub win: (i32, i32, i32, i32),
     pub notch: Notch,
@@ -120,7 +121,7 @@ pub fn first_page() -> Page {
 }
 
 impl NotchWin {
-    pub fn open(on: &monitor::Monitor, look: &Look, minimal: bool) -> Result<Self> {
+    pub fn open(on: &monitor::Monitor, look: &Look, minimal: bool, hud_size: notch::HudSize) -> Result<Self> {
         let hwnd = create_window(on.rect.left, on.rect.top)?;
         let mut renderer = Renderer::new().inspect_err(|_| unsafe {
             let _ = DestroyWindow(hwnd);
@@ -131,6 +132,7 @@ impl NotchWin {
             monitor_id: on.id.clone(),
             hwnd,
             monitor: RECT::default(),
+            dpi_scale: 1.0,
             scale: 1.0,
             win: (0, 0, 1, 1),
             notch: Notch::new(minimal),
@@ -176,15 +178,15 @@ impl NotchWin {
             cal_zone: None,
             cal_zone_at: None,
         };
-        win.place(on, false);
+        win.place(on, hud_size, false);
         Ok(win)
     }
 
-    pub fn place(&mut self, on: &monitor::Monitor, reset_liquid: bool) -> bool {
+    pub fn place(&mut self, on: &monitor::Monitor, hud_size: notch::HudSize, reset_liquid: bool) -> bool {
         let before = (self.monitor, self.scale);
         self.renderer.reset_placement();
-        let (scale, win) = monitor::window_bounds(on.rect, on.dpi, MAX_W, MAX_H);
-        (self.monitor, self.scale, self.win) = (on.rect, scale, win);
+        (self.monitor, self.dpi_scale) = (on.rect, on.scale());
+        (self.scale, self.win) = monitor::window_bounds_scaled(on.rect, on.dpi, hud_size.factor(), MAX_W, MAX_H);
         let moved = before != (self.monitor, self.scale);
         if moved {
             system::log(&format!("notch on {} {} at {},{} ({}%)", on.device, on.label(), on.rect.left, on.rect.top, on.scale_percent()));

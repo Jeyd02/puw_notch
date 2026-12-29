@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::i18n::{fill, tr, Lang};
 use crate::hooks::Hook;
 use crate::monitor;
-use crate::notch::{GlassStyle, Style, Theme};
+use crate::notch::{GlassStyle, HudSize, Style, Theme};
 use crate::render::{Page, Renderer, SettingsView, PAGES};
 
 pub const CLASS: PCWSTR = w!("PuwNotchSettings");
@@ -134,7 +134,9 @@ pub enum Action {
     GlassBlur(u8),
     Connect(Hook),
     NotchStyle(Style),
+    HudSize(HudSize),
     Page(Page),
+    NavAlways,
     Approve,
     VolumeKeys,
     Activity,
@@ -173,7 +175,9 @@ pub struct Model {
     pub glass_blur: u8,
     pub glass_alpha: f32,
     pub style: Style,
+    pub hud_size: HudSize,
     pub pages: u16,
+    pub nav_always: bool,
     pub approve: bool,
     pub volume_keys: bool,
     pub activity: bool,
@@ -320,6 +324,14 @@ fn look(m: &Model) -> Vec<Item> {
         Item::Heading { text: tr("Kiểu notch", "Notch style"), aside: None },
         option(style_name(Style::Ears), tr("Dính mép trên màn hình", "Flush with the top edge"), false, GlassStyle::Raised, 2, m.style == Style::Ears, Action::NotchStyle(Style::Ears)),
         option(style_name(Style::Pill), tr("Nổi cách mép trên", "Floats below the top edge"), true, GlassStyle::Raised, 2, m.style == Style::Pill, Action::NotchStyle(Style::Pill)),
+        Item::Choice {
+            label: tr("Kích thước HUD", "HUD size"),
+            options: vec![
+                (tr("Chuẩn", "Normal"), m.hud_size == HudSize::Normal, Action::HudSize(HudSize::Normal)),
+                (tr("Lớn", "Large"), m.hud_size == HudSize::Large, Action::HudSize(HudSize::Large)),
+                (tr("Rất lớn", "XL"), m.hud_size == HudSize::ExtraLarge, Action::HudSize(HudSize::ExtraLarge)),
+            ],
+        },
         Item::Heading { text: tr("Kiểu kính", "Glass style"), aside: None },
         option(tr("Kính nổi", "Raised"), tr("Viền và ánh sáng ở mép", "Rim and edge light"), m.style == Style::Pill, GlassStyle::Raised, 3, m.glass_style == GlassStyle::Raised, Action::GlassStyle(GlassStyle::Raised)),
         option(tr("Kính phẳng", "Flat"), tr("Không viền, chỉ nền mờ", "No rim, blurred only"), m.style == Style::Pill, GlassStyle::Flat, 3, m.glass_style == GlassStyle::Flat, Action::GlassStyle(GlassStyle::Flat)),
@@ -343,7 +355,10 @@ fn look(m: &Model) -> Vec<Item> {
 
 fn pages(m: &Model) -> Vec<Item> {
     let shown = PAGES.iter().filter(|p| m.pages & p.bit() != 0).count();
-    let mut items = vec![Item::Heading { text: tr("Đang bật", "Shown"), aside: Some(count_text(shown)) }];
+    let mut items = vec![
+        Item::Switch { label: tr("Luôn hiện thanh chọn trang", "Always show page icons"), note: Some(tr("Hiện sẵn hàng biểu tượng trang khi mở notch", "Keep the page switcher visible when the notch is expanded")), glyph: None, on: m.nav_always, action: Action::NavAlways },
+        Item::Heading { text: tr("Đang bật", "Shown"), aside: Some(count_text(shown)) },
+    ];
     items.extend(PAGES.iter().map(|&p| Item::Tile { label: p.name(), glyph: page_glyph(p), on: m.pages & p.bit() != 0, action: Action::Page(p) }));
     items
 }
@@ -484,6 +499,9 @@ pub fn place(items: Vec<Item>) -> Vec<Placed> {
                 Rect { x: CX + hero_w + GAP, y: start + idx as f32 * (STAT_H + GAP), w: CW - hero_w - GAP, h }
             }
             _ => {
+                if kind != 0 && item.is_row() {
+                    y += GAP;
+                }
                 (kind, count) = (0, 0);
                 let rect = Rect { x: CX, y, w: CW, h };
                 y += h;
@@ -760,7 +778,7 @@ mod tests {
     const SIDE_ID: &str = r"\\?\DISPLAY#ACR0B0E#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
     fn model() -> Model {
-        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, pages: 0x3FF & !Page::Usage.bit(), approve: true, volume_keys: false, activity: false, autostart: true, lang: Lang::Vi, hooks: [false; 3], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false }
+        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, autostart: true, lang: Lang::Vi, hooks: [false; 3], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false }
     }
 
     fn two_monitors() -> Vec<MonitorItem> {
@@ -920,6 +938,46 @@ mod tests {
         assert_eq!(tiles[0].rect.x, tiles[3].rect.x);
         assert!(tiles[0].rect.x < tiles[1].rect.x && tiles[1].rect.x < tiles[2].rect.x);
         assert!(tiles[3].rect.y > tiles[0].rect.y && tiles[0].rect.y == tiles[2].rect.y);
+    }
+
+    #[test]
+    fn the_hud_size_sits_under_the_notch_styles_and_each_size_takes_its_click() {
+        let mut m = model();
+        for size in [HudSize::Normal, HudSize::Large, HudSize::ExtraLarge] {
+            m.hud_size = size;
+            let placed = place(section_items(Section::Look, &m));
+            let at = placed.iter().position(|p| p.targets.iter().any(|t| matches!(t.1, Action::HudSize(_)))).unwrap();
+            let (card, row) = (&placed[at - 1], &placed[at]);
+            assert!(matches!(card.item, Item::Option { action: Action::NotchStyle(Style::Pill), .. }));
+            assert_eq!(row.rect.y, card.rect.y + card.rect.h + GAP, "the row does not touch the cards");
+            assert!(matches!(placed[at + 1].item, Item::Heading { .. }));
+            let Item::Choice { options, .. } = &row.item else { panic!("a choice of sizes") };
+            assert_eq!(options.iter().filter(|o| o.1).map(|o| o.2).collect::<Vec<_>>(), [Action::HudSize(size)]);
+            assert_eq!(row.targets.iter().map(|t| t.1).collect::<Vec<_>>(), [HudSize::Normal, HudSize::Large, HudSize::ExtraLarge].map(Action::HudSize));
+            for (r, action) in &row.targets {
+                assert!(r.x >= row.rect.x && r.x + r.w <= row.rect.x + row.rect.w && r.x + r.w <= WIDTH, "{r:?}");
+                assert!(r.y >= row.rect.y && r.y + r.h <= row.rect.y + row.rect.h, "{r:?}");
+                for x in [r.x + 1.0, r.x + r.w / 2.0, r.x + r.w - 1.0] {
+                    assert_eq!(hit_at(Section::Look, &m, x, r.y + r.h / 2.0, 0.0, false), Some(*action));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_page_icons_switch_sits_above_the_page_tiles() {
+        let mut m = model();
+        for on in [false, true] {
+            m.nav_always = on;
+            let placed = place(section_items(Section::Pages, &m));
+            assert!(matches!(placed[0].item, Item::Switch { on: shown, note: Some(_), action: Action::NavAlways, .. } if shown == on));
+            assert!(matches!(placed[1].item, Item::Heading { .. }) && matches!(placed[2].item, Item::Tile { .. }));
+            let r = placed[0].rect;
+            assert!(r.y + r.h <= placed[1].rect.y);
+            for x in [r.x + 10.0, r.x + r.w - 20.0] {
+                assert_eq!(hit_at(Section::Pages, &m, x, r.y + r.h / 2.0, 0.0, false), Some(Action::NavAlways));
+            }
+        }
     }
 
     #[test]
