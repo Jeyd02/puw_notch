@@ -139,6 +139,7 @@ mod ccd {
     pub const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
     pub const GET_SOURCE_NAME: u32 = 1;
     pub const GET_TARGET_NAME: u32 = 2;
+    pub const GET_SDR_WHITE_LEVEL: u32 = 11;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -210,6 +211,13 @@ mod ccd {
         pub device_path: [u16; 128],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SdrWhiteLevel {
+        pub header: DeviceInfoHeader,
+        pub level: u32,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         pub fn GetDisplayConfigBufferSizes(flags: u32, path_count: *mut u32, mode_count: *mut u32) -> u32;
@@ -221,6 +229,12 @@ mod ccd {
         let header = DeviceInfoHeader { kind: GET_SOURCE_NAME, size: size_of::<SourceDeviceName>() as u32, adapter_id: source.adapter_id, id: source.id };
         let mut request = SourceDeviceName { header, gdi_device_name: [0; 32] };
         (unsafe { DisplayConfigGetDeviceInfo((&raw mut request).cast()) } == 0).then_some(request)
+    }
+
+    pub fn sdr_white_level(target: &PathTargetInfo) -> Option<u32> {
+        let header = DeviceInfoHeader { kind: GET_SDR_WHITE_LEVEL, size: size_of::<SdrWhiteLevel>() as u32, adapter_id: target.adapter_id, id: target.id };
+        let mut request = SdrWhiteLevel { header, level: 0 };
+        (unsafe { DisplayConfigGetDeviceInfo((&raw mut request).cast()) } == 0).then_some(request.level)
     }
 
     pub fn target_name(target: &PathTargetInfo) -> Option<TargetDeviceName> {
@@ -237,6 +251,18 @@ mod ccd {
         };
         (unsafe { DisplayConfigGetDeviceInfo((&raw mut request).cast()) } == 0).then_some(request)
     }
+}
+
+const SDR_WHITE_UNIT: f32 = 1000.0;
+
+fn white_scale(level: Option<u32>) -> f32 {
+    level.filter(|l| *l > 0).map_or(1.0, |l| l as f32 / SDR_WHITE_UNIT)
+}
+
+pub fn sdr_white(device: &[u16; 32]) -> f32 {
+    let device = wide_text(device);
+    let on_device = |path: &ccd::PathInfo| ccd::source_name(&path.source).is_some_and(|s| wide_text(&s.gdi_device_name).eq_ignore_ascii_case(&device));
+    white_scale(active_paths().iter().filter(|path| on_device(path)).find_map(|path| ccd::sdr_white_level(&path.target)))
 }
 
 struct ConfiguredTarget {
@@ -371,6 +397,12 @@ mod tests {
         assert!(main.same(&main) && main.same(&Choice::Id(MAIN_ID.to_ascii_lowercase())));
         assert!(!main.same(&Choice::Id(LEFT_ID.into())));
         assert!(!main.same(&Choice::Primary) && !Choice::Primary.same(&main));
+    }
+
+    #[test]
+    fn an_unknown_sdr_white_level_leaves_the_colours_alone() {
+        assert_eq!([None, Some(0), Some(1000), Some(2500)].map(white_scale), [1.0, 1.0, 1.0, 2.5]);
+        assert_eq!(size_of::<ccd::SdrWhiteLevel>(), 24);
     }
 
     #[test]

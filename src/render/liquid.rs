@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result, HRESULT, PCSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
     ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
@@ -13,13 +14,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
     D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIFactory4, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, IDXGISwapChain1,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource, IDXGISwapChain1,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 const HLSL_SRC: &str = r#"
@@ -210,6 +212,27 @@ float4 glass_px(VSOut inp) {
 
 float4 ps_main(VSOut inp) : SV_TARGET {
     return glass_px(inp) * reveal;
+}
+"#;
+
+const HDR_HLSL_SRC: &str = r#"
+Texture2D<float4> desktop : register(t0);
+
+cbuffer Sdr : register(b0) {
+    float white;
+    float3 unused;
+};
+
+float4 vs_main(uint id : SV_VertexID) : SV_POSITION {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 ps_sdr(float4 pos : SV_POSITION) : SV_TARGET {
+    float3 c = saturate(desktop.Load(int3(pos.xy, 0)).rgb / white);
+    float3 low = c * 12.92;
+    float3 high = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
+    return float4(c <= 0.0031308 ? low : high, 1.0);
 }
 "#;
 
@@ -441,9 +464,167 @@ fn settle_redraw_due(pending: bool, steady: bool, since_last: Option<Duration>) 
     pending && !steady && since_last.is_some_and(|since| since >= SETTLE_GAP)
 }
 
+struct CrossAdapter {
+    d3d: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    staging: Option<ID3D11Texture2D>,
+    staging_size: (u32, u32),
+}
+
+impl CrossAdapter {
+    fn new(adapter: &IDXGIAdapter1) -> Result<Self> {
+        let (mut d3d, mut ctx) = (None, None);
+        unsafe { D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, Some(&mut ctx))? };
+        let (Some(d3d), Some(ctx)) = (d3d, ctx) else { return Err(E_FAIL.into()) };
+        Ok(Self { d3d, ctx, staging: None, staging_size: (0, 0) })
+    }
+
+    fn ensure_staging(&mut self, size: (u32, u32)) -> Result<ID3D11Texture2D> {
+        if let Some(staging) = self.staging.as_ref().filter(|_| self.staging_size == size) {
+            return Ok(staging.clone());
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut made = None;
+        unsafe { self.d3d.CreateTexture2D(&desc, None, Some(&mut made))? };
+        let staging: ID3D11Texture2D = made.ok_or(E_FAIL)?;
+        self.staging = Some(staging.clone());
+        self.staging_size = size;
+        Ok(staging)
+    }
+
+    fn carry(&mut self, desktop: &ID3D11Texture2D, src: &D3D11_BOX, ctx: &ID3D11DeviceContext, bg_tex: &ID3D11Texture2D, dst: &D3D11_BOX, size: (u32, u32)) -> Result<()> {
+        let staging = self.ensure_staging(size)?;
+        unsafe {
+            self.ctx.CopySubresourceRegion(&staging, 0, dst.left, dst.top, 0, desktop, 0, Some(src));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let first = (mapped.pData as *const u8).add(dst.top as usize * mapped.RowPitch as usize + dst.left as usize * 4);
+            ctx.UpdateSubresource(bg_tex, 0, Some(dst), first.cast(), mapped.RowPitch, 0);
+            self.ctx.Unmap(&staging, 0);
+        }
+        Ok(())
+    }
+}
+
+struct HdrTextures {
+    linear: ID3D11Texture2D,
+    linear_srv: ID3D11ShaderResourceView,
+    sdr: ID3D11Texture2D,
+    sdr_rtv: ID3D11RenderTargetView,
+    size: (u32, u32),
+}
+
+impl HdrTextures {
+    fn new(d3d: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        let texture = |format: DXGI_FORMAT, bind: u32| -> Result<ID3D11Texture2D> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind,
+                ..Default::default()
+            };
+            let mut made = None;
+            unsafe { d3d.CreateTexture2D(&desc, None, Some(&mut made))? };
+            made.ok_or_else(|| E_FAIL.into())
+        };
+        let linear = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
+        let sdr = texture(DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+        let (mut linear_srv, mut sdr_rtv) = (None, None);
+        unsafe {
+            d3d.CreateShaderResourceView(&linear, None, Some(&mut linear_srv))?;
+            d3d.CreateRenderTargetView(&sdr, None, Some(&mut sdr_rtv))?;
+        }
+        Ok(Self { linear, linear_srv: linear_srv.ok_or(E_FAIL)?, sdr, sdr_rtv: sdr_rtv.ok_or(E_FAIL)?, size })
+    }
+}
+
+struct HdrPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cbuf: ID3D11Buffer,
+    tex: HdrTextures,
+}
+
+impl HdrPass {
+    fn new(d3d: &ID3D11Device, white: f32, size: (u32, u32)) -> Result<Self> {
+        let vs_blob = compile_hlsl(HDR_HLSL_SRC, "vs_main", "vs_4_0")?;
+        let ps_blob = compile_hlsl(HDR_HLSL_SRC, "ps_sdr", "ps_4_0")?;
+        let level = [white, 0.0, 0.0, 0.0];
+        let level_desc = D3D11_BUFFER_DESC { ByteWidth: size_of_val(&level) as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+        let level_data = D3D11_SUBRESOURCE_DATA { pSysMem: level.as_ptr().cast(), ..Default::default() };
+        let (mut vs, mut ps, mut cbuf) = (None, None, None);
+        unsafe {
+            let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
+            d3d.CreateVertexShader(bytes(&vs_blob), None, Some(&mut vs))?;
+            d3d.CreatePixelShader(bytes(&ps_blob), None, Some(&mut ps))?;
+            d3d.CreateBuffer(&level_desc, Some(&level_data), Some(&mut cbuf))?;
+        }
+        Ok(Self { vs: vs.ok_or(E_FAIL)?, ps: ps.ok_or(E_FAIL)?, cbuf: cbuf.ok_or(E_FAIL)?, tex: HdrTextures::new(d3d, size)? })
+    }
+
+    fn convert(&self, ctx: &ID3D11DeviceContext, desktop: &ID3D11Texture2D, src: &D3D11_BOX, dst: &D3D11_BOX) {
+        let area = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: self.tex.size.0 as f32, Height: self.tex.size.1 as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+        unsafe {
+            ctx.CopySubresourceRegion(&self.tex.linear, 0, dst.left, dst.top, 0, desktop, 0, Some(src));
+            ctx.RSSetState(None);
+            ctx.RSSetViewports(Some(&[area]));
+            ctx.OMSetBlendState(None, None, 0xFFFFFFFF);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            ctx.OMSetRenderTargets(Some(&[Some(self.tex.sdr_rtv.clone())]), None);
+            ctx.PSSetShaderResources(0, Some(&[Some(self.tex.linear_srv.clone())]));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+    }
+}
+
 struct OutputDup {
     dup: IDXGIOutputDuplication,
+    output: IDXGIOutput,
     rect: (i32, i32, i32, i32),
+    cross: Option<CrossAdapter>,
+    hdr: Option<HdrPass>,
+}
+
+impl OutputDup {
+    fn open(output: IDXGIOutput, rect: (i32, i32, i32, i32), d3d: &ID3D11Device, cross: Option<CrossAdapter>) -> Result<Self> {
+        let device = cross.as_ref().map_or(d3d, |c| &c.d3d);
+        let dup = unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(device)? };
+        Ok(Self { dup, output, rect, cross, hdr: None })
+    }
+
+    fn hdr_pass(&mut self, d3d: &ID3D11Device, size: (u32, u32)) -> Result<&HdrPass> {
+        let device = self.cross.as_ref().map_or(d3d, |c| &c.d3d);
+        match &mut self.hdr {
+            Some(hdr) if hdr.tex.size == size => {}
+            Some(hdr) => hdr.tex = HdrTextures::new(device, size)?,
+            None => {
+                let white = crate::monitor::sdr_white(&unsafe { self.output.GetDesc()? }.DeviceName);
+                self.hdr = Some(HdrPass::new(device, white, size)?);
+            }
+        }
+        self.hdr.as_ref().ok_or_else(|| E_FAIL.into())
+    }
 }
 
 fn point_in_rect(cx: i32, cy: i32, r: (i32, i32, i32, i32)) -> bool {
@@ -458,13 +639,7 @@ fn retry_delay(failures: u8) -> Duration {
     Duration::from_millis(RETRY_MS[(failures as usize).min(RETRY_MS.len() - 1)])
 }
 
-fn open_duplication(d3d: &ID3D11Device, cx: i32, cy: i32) -> Result<OutputDup> {
-    let adapter = unsafe {
-        let own = d3d.cast::<IDXGIDevice>()?.GetAdapter()?;
-        let stale = own.GetParent::<IDXGIFactory1>().is_ok_and(|parent| !parent.IsCurrent().as_bool());
-        let fresh = || -> Result<IDXGIAdapter> { CreateDXGIFactory1::<IDXGIFactory4>()?.EnumAdapterByLuid(own.GetDesc()?.AdapterLuid) };
-        stale.then(fresh).and_then(Result::ok).unwrap_or(own)
-    };
+fn output_under(adapter: &IDXGIAdapter1, cx: i32, cy: i32) -> Option<(IDXGIOutput, (i32, i32, i32, i32))> {
     let (mut outputs, mut rects) = (Vec::new(), Vec::new());
     let mut i = 0;
     while let Ok(output) = unsafe { adapter.EnumOutputs(i) } {
@@ -475,9 +650,31 @@ fn open_duplication(d3d: &ID3D11Device, cx: i32, cy: i32) -> Result<OutputDup> {
             rects.push((rc.left, rc.top, rc.right, rc.bottom));
         }
     }
-    let at = output_index_at(&rects, cx, cy).ok_or(DXGI_ERROR_NOT_FOUND)?;
-    let dup = unsafe { outputs[at].cast::<IDXGIOutput1>()?.DuplicateOutput(d3d)? };
-    Ok(OutputDup { dup, rect: rects[at] })
+    output_index_at(&rects, cx, cy).map(|at| (outputs.swap_remove(at), rects[at]))
+}
+
+fn open_duplication(d3d: &ID3D11Device, cx: i32, cy: i32) -> Result<OutputDup> {
+    unsafe {
+        let own = d3d.cast::<IDXGIDevice>()?.GetAdapter()?.cast::<IDXGIAdapter1>()?;
+        let parent: IDXGIFactory1 = own.GetParent()?;
+        let current = parent.IsCurrent().as_bool();
+        if current {
+            if let Some((output, rect)) = output_under(&own, cx, cy) {
+                return OutputDup::open(output, rect, d3d, None);
+            }
+        }
+        let factory = if current { parent } else { CreateDXGIFactory1()? };
+        let (adapter, output, rect) = (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .find_map(|a| output_under(&a, cx, cy).map(|(o, r)| (a, o, r)))
+            .ok_or(DXGI_ERROR_NOT_FOUND)?;
+        if adapter.GetDesc1()?.AdapterLuid == own.GetDesc1()?.AdapterLuid {
+            if let Ok(opened) = OutputDup::open(output.clone(), rect, d3d, None) {
+                return Ok(opened);
+            }
+        }
+        OutputDup::open(output, rect, d3d, Some(CrossAdapter::new(&adapter)?))
+    }
 }
 
 struct BlurTarget {
@@ -514,6 +711,8 @@ pub(super) struct LiquidPass {
     settling: bool,
     retry_after: Option<Instant>,
     retry_count: u8,
+    #[cfg(test)]
+    last_error: Option<HRESULT>,
     #[cfg(test)]
     held: bool,
     bubble_luma: LumaProbe,
@@ -683,6 +882,8 @@ impl LiquidPass {
                 retry_after: None,
                 retry_count: 0,
                 #[cfg(test)]
+                last_error: None,
+                #[cfg(test)]
                 held: false,
                 bubble_luma: LumaProbe::default(),
                 body_luma: LumaProbe::default(),
@@ -777,13 +978,17 @@ impl LiquidPass {
         }
         match open_duplication(d3d, cx, cy) {
             Ok(d) => {
-                crate::system::log("liquid: desktop duplication ready");
+                crate::system::log(if d.cross.is_some() { "liquid: desktop duplication ready, over another GPU" } else { "liquid: desktop duplication ready" });
                 self.dup_rect = Some(d.rect);
                 self.dup = Some(d);
                 self.retry_after = None;
                 true
             }
             Err(e) => {
+                #[cfg(test)]
+                {
+                    self.last_error = Some(e.code());
+                }
                 let wait = retry_delay(self.retry_count);
                 if (self.retry_count as usize) < RETRY_MS.len() {
                     crate::system::log(&format!("liquid: desktop duplication refused ({:?}), retry in {} ms", e.code(), wait.as_millis()));
@@ -796,19 +1001,18 @@ impl LiquidPass {
         }
     }
 
-    /// Copies the notch rectangle out of a duplicated desktop frame into `bg_tex`.
     fn copy_region(
         d3d: &ID3D11Device,
+        out: &mut OutputDup,
         res: &IDXGIResource,
         bg_tex: &ID3D11Texture2D,
         ox: i32,
         oy: i32,
         w: i32,
         h: i32,
-    ) -> bool {
-        let (Ok(desktop_tex), Ok(ctx)) = (res.cast::<ID3D11Texture2D>(), (unsafe { d3d.GetImmediateContext() })) else {
-            return false;
-        };
+    ) -> Result<()> {
+        let mut desktop_tex = res.cast::<ID3D11Texture2D>()?;
+        let ctx = unsafe { d3d.GetImmediateContext()? };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { desktop_tex.GetDesc(&mut desc) };
         let src_l = ox.max(0);
@@ -816,13 +1020,27 @@ impl LiquidPass {
         let src_r = (ox + w).min(desc.Width as i32);
         let src_b = (oy + h).min(desc.Height as i32);
         if src_r <= src_l || src_b <= src_t {
-            return false;
+            return Err(E_FAIL.into());
         }
-        let src_box = D3D11_BOX { left: src_l as u32, top: src_t as u32, front: 0, right: src_r as u32, bottom: src_b as u32, back: 1 };
-        unsafe {
-            ctx.CopySubresourceRegion(bg_tex, 0, (src_l - ox).max(0) as u32, (src_t - oy).max(0) as u32, 0, &desktop_tex, 0, Some(&src_box));
+        let size = (w as u32, h as u32);
+        let mut src_box = D3D11_BOX { left: src_l as u32, top: src_t as u32, front: 0, right: src_r as u32, bottom: src_b as u32, back: 1 };
+        let dst_box = D3D11_BOX { left: (src_l - ox) as u32, top: (src_t - oy) as u32, front: 0, right: (src_r - ox) as u32, bottom: (src_b - oy) as u32, back: 1 };
+        match desc.Format {
+            DXGI_FORMAT_B8G8R8A8_UNORM => {}
+            DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                let capture_ctx = out.cross.as_ref().map_or(&ctx, |c| &c.ctx).clone();
+                let hdr = out.hdr_pass(d3d, size)?;
+                hdr.convert(&capture_ctx, &desktop_tex, &src_box, &dst_box);
+                desktop_tex = hdr.tex.sdr.clone();
+                src_box = dst_box;
+            }
+            _ => return Err(DXGI_ERROR_UNSUPPORTED.into()),
         }
-        true
+        match out.cross.as_mut() {
+            None => unsafe { ctx.CopySubresourceRegion(bg_tex, 0, dst_box.left, dst_box.top, 0, &desktop_tex, 0, Some(&src_box)) },
+            Some(cap) => cap.carry(&desktop_tex, &src_box, &ctx, bg_tex, &dst_box, size)?,
+        }
+        Ok(())
     }
 
     /// True while the glass is still appearing, so frames must keep coming.
@@ -855,6 +1073,10 @@ impl LiquidPass {
     }
 
     fn lose_duplication(&mut self, hwnd: HWND, code: HRESULT) -> CaptureStatus {
+        #[cfg(test)]
+        {
+            self.last_error = Some(code);
+        }
         let wait = if code == DXGI_ERROR_ACCESS_LOST {
             ACCESS_LOST_WAIT
         } else {
@@ -912,7 +1134,7 @@ impl LiquidPass {
         let echo = since_last.is_some_and(|since| since < ECHO_WINDOW);
         let mut lost = None;
         let mut dirty = std::mem::take(&mut self.dirty_buf);
-        if let (Some(out), Some(bg_tex)) = (&self.dup, &self.bg_tex) {
+        if let (Some(out), Some(bg_tex)) = (&mut self.dup, &self.bg_tex) {
             loop {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut res: Option<IDXGIResource> = None;
@@ -945,22 +1167,28 @@ impl LiquidPass {
                 }
                 if copy {
                     if let Some(r) = &res {
-                        if Self::copy_region(d3d, r, bg_tex, ox, oy, w, h) {
-                            copied = true;
-                            match action {
-                                Some(UnderNotch::Show) => show = true,
-                                Some(UnderNotch::Refresh) => {
-                                    show = true;
-                                    self.missed = false;
-                                    self.unshown = true;
+                        match Self::copy_region(d3d, out, r, bg_tex, ox, oy, w, h) {
+                            Ok(()) => {
+                                copied = true;
+                                match action {
+                                    Some(UnderNotch::Show) => show = true,
+                                    Some(UnderNotch::Refresh) => {
+                                        show = true;
+                                        self.missed = false;
+                                        self.unshown = true;
+                                    }
+                                    Some(UnderNotch::Hold) => self.unshown = true,
+                                    _ => {}
                                 }
-                                Some(UnderNotch::Hold) => self.unshown = true,
-                                _ => {}
                             }
+                            Err(e) => lost = Some(e.code()),
                         }
                     }
                 }
                 unsafe { let _ = out.dup.ReleaseFrame(); }
+                if lost.is_some() {
+                    break;
+                }
             }
         }
         self.dirty_buf = dirty;
@@ -1204,9 +1432,6 @@ mod tests {
     }
 
     use super::*;
-    use windows::Win32::Foundation::{E_FAIL, HMODULE};
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
-    use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION};
 
     #[test]
     fn backdrop_luma_averages_only_the_measured_pixels_of_each_row() {
@@ -1253,10 +1478,14 @@ mod tests {
         assert_eq!(output_index_at(&[], 0, 0), None);
     }
 
-    fn test_pass() -> LiquidPass {
+    fn test_device() -> ID3D11Device {
         let mut d3d = None;
-        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None) }.unwrap();
-        LiquidPass::new(&d3d.unwrap()).unwrap()
+        unsafe { D3D11CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None) }.unwrap();
+        d3d.unwrap()
+    }
+
+    fn test_pass() -> LiquidPass {
+        LiquidPass::new(&test_device()).unwrap()
     }
 
     #[test]
@@ -1303,6 +1532,70 @@ mod tests {
         pass.excluded_since = Some(Instant::now());
         assert!(pass.lose_duplication(HWND::default(), DXGI_ERROR_ACCESS_LOST) == CaptureStatus::Reused, "the last frame stays on screen");
         assert!(pass.excluded_since.is_some());
+    }
+
+    #[test]
+    fn an_hdr_desktop_is_read_with_its_sdr_white_as_plain_white() {
+        const WHITE: f32 = 2.5;
+        let half = |v: f32| -> u16 {
+            if v == 0.0 {
+                return 0;
+            }
+            let bits = v.to_bits();
+            ((((bits >> 23) as i32 - 127 + 15) as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
+        };
+        let d3d = test_device();
+        let texels: Vec<u16> = [[0.0, 0.0, 0.0], [WHITE, WHITE, WHITE], [WHITE * 0.2140, 0.0, WHITE], [WHITE * 4.0, WHITE * 0.0021, 0.0]].iter().flat_map(|c| [half(c[0]), half(c[1]), half(c[2]), half(1.0)]).collect();
+        let desc = D3D11_TEXTURE2D_DESC { Width: 4, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R16G16B16A16_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+        let data = D3D11_SUBRESOURCE_DATA { pSysMem: texels.as_ptr().cast(), SysMemPitch: 32, ..Default::default() };
+        let read_desc = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_B8G8R8A8_UNORM, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..desc };
+        let (mut desktop, mut read) = (None, None);
+        let pixels = unsafe {
+            d3d.CreateTexture2D(&desc, Some(&data), Some(&mut desktop)).unwrap();
+            d3d.CreateTexture2D(&read_desc, None, Some(&mut read)).unwrap();
+            let read = read.unwrap();
+            let ctx = d3d.GetImmediateContext().unwrap();
+            let all = D3D11_BOX { left: 0, top: 0, front: 0, right: 4, bottom: 1, back: 1 };
+            let pass = HdrPass::new(&d3d, WHITE, (4, 1)).unwrap();
+            pass.convert(&ctx, &desktop.unwrap(), &all, &all);
+            ctx.CopyResource(&read, &pass.tex.sdr);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            std::slice::from_raw_parts(mapped.pData as *const [u8; 4], 4).to_vec()
+        };
+        for (got, want) in pixels.iter().zip([[0, 0, 0, 255], [255, 255, 255, 255], [255, 0, 128, 255], [0, 7, 255, 255]]) {
+            assert!(got.iter().zip(want).all(|(g, w): (&u8, i32)| (*g as i32 - w).abs() <= 1), "{got:?} is not {want:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the real screen: every connected monitor, also one on another GPU, gives its own backdrop"]
+    fn every_connected_monitor_can_be_captured() {
+        use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut d3d = None;
+            D3D11CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None).unwrap();
+            let d3d = d3d.unwrap();
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("Capture probe"), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let mut pass = LiquidPass::new(&d3d).unwrap();
+            for m in crate::monitor::enumerate() {
+                let (_, (x, y, w, h)) = crate::monitor::window_bounds(m.rect, m.dpi, crate::notch::MAX_W, crate::notch::MAX_H);
+                let started = Instant::now();
+                while pass.capture_region(&d3d, hwnd, (0, 0, 0, 0), x, y, w, h) != CaptureStatus::Updated {
+                    assert!(pass.dup.is_some(), "{}: refused, {:?}", m.label(), pass.last_error);
+                    assert!(started.elapsed() < Duration::from_secs(5), "{}: no frame", m.label());
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+                pass.probe_luma(&d3d, false, (0.0, 0.0, w as f32, h as f32));
+                let dup = pass.dup.as_ref().unwrap();
+                assert_eq!(dup.rect, (m.rect.left, m.rect.top, m.rect.right, m.rect.bottom));
+                let other_gpu = dup.cross.is_some();
+                println!("{}: other GPU {other_gpu}, HDR {}, luma {:?}, {:?}", m.label(), dup.hdr.is_some(), pass.body_luma(), started.elapsed());
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 
     #[test]
