@@ -137,6 +137,7 @@ pub enum Action {
     HudSize(HudSize),
     Page(Page),
     NavAlways,
+    NavLabels,
     Approve,
     VolumeKeys,
     Activity,
@@ -186,6 +187,7 @@ pub struct Model {
     pub hud_size: HudSize,
     pub pages: u16,
     pub nav_always: bool,
+    pub nav_labels: bool,
     pub approve: bool,
     pub volume_keys: bool,
     pub activity: bool,
@@ -368,6 +370,7 @@ fn pages(m: &Model) -> Vec<Item> {
     let shown = PAGES.iter().filter(|p| m.pages & p.bit() != 0).count();
     let mut items = vec![
         Item::Switch { label: tr("Luôn hiện thanh chọn trang", "Always show page icons"), note: Some(tr("Hiện sẵn hàng biểu tượng trang khi mở notch", "Keep the page switcher visible when the notch is expanded")), glyph: None, on: m.nav_always, action: Action::NavAlways },
+        Item::Switch { label: tr("Hiện nhãn trên biểu tượng trang", "Show page icon labels"), note: Some(tr("Hiện tên trang nhỏ phía trên từng biểu tượng điều hướng", "Show subtle page names above each navigation icon")), glyph: None, on: m.nav_labels, action: Action::NavLabels },
         Item::Heading { text: tr("Đang bật", "Shown"), aside: Some(count_text(shown)) },
     ];
     items.extend(PAGES.iter().map(|&p| Item::Tile { label: p.name(), glyph: page_glyph(p), on: m.pages & p.bit() != 0, action: Action::Page(p) }));
@@ -804,7 +807,7 @@ mod tests {
     const SIDE_ID: &str = r"\\?\DISPLAY#ACR0B0E#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
     fn model() -> Model {
-        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, approve: true, volume_keys: false, activity: false, open_apps: false, autostart: true, lang: Lang::Vi, hooks: [false; 4], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false, stay_over: Vec::new(), stay_over_apps: three_apps() }
+        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, nav_labels: true, approve: true, volume_keys: false, activity: false, open_apps: false, autostart: true, lang: Lang::Vi, hooks: [false; 4], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false, stay_over: Vec::new(), stay_over_apps: three_apps() }
     }
 
     fn two_monitors() -> Vec<MonitorItem> {
@@ -1068,15 +1071,20 @@ mod tests {
     #[test]
     fn the_page_icons_switch_sits_above_the_page_tiles() {
         let mut m = model();
-        for on in [false, true] {
-            m.nav_always = on;
+        for (always, labels) in [(false, false), (false, true), (true, false), (true, true)] {
+            (m.nav_always, m.nav_labels) = (always, labels);
             let placed = place(section_items(Section::Pages, &m));
-            assert!(matches!(placed[0].item, Item::Switch { on: shown, note: Some(_), action: Action::NavAlways, .. } if shown == on));
-            assert!(matches!(placed[1].item, Item::Heading { .. }) && matches!(placed[2].item, Item::Tile { .. }));
-            let r = placed[0].rect;
-            assert!(r.y + r.h <= placed[1].rect.y);
-            for x in [r.x + 10.0, r.x + r.w - 20.0] {
-                assert_eq!(hit_at(Section::Pages, &m, x, r.y + r.h / 2.0, 0.0, false), Some(Action::NavAlways));
+            assert!(matches!(placed[0].item, Item::Switch { on, note: Some(_), action: Action::NavAlways, .. } if on == always));
+            assert!(matches!(placed[1].item, Item::Switch { on, note: Some(_), action: Action::NavLabels, .. } if on == labels));
+            assert!(matches!(placed[2].item, Item::Heading { .. }) && matches!(placed[3].item, Item::Tile { .. }));
+            for (at, action) in [(0, Action::NavAlways), (1, Action::NavLabels)] {
+                let r = placed[at].rect;
+                assert!(r.y + r.h <= placed[at + 1].rect.y, "{action:?} does not touch the row under it");
+                for x in [r.x + 10.0, r.x + r.w - 20.0] {
+                    for y in [r.y + 1.0, r.y + r.h / 2.0, r.y + r.h - 1.0] {
+                        assert_eq!(hit_at(Section::Pages, &m, x, y, 0.0, false), Some(action));
+                    }
+                }
             }
         }
     }

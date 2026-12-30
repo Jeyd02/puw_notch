@@ -66,7 +66,7 @@ impl Renderer {
                 dx += dw + gap;
             }
             if nav_fade > 0.01 {
-                let cells = nav_cells(cx, s, ph);
+                let cells = nav_cells(cx, s, ph, self.nav_labels);
                 let cell_of = |page: Page| cells.iter().find(|(p, _)| *p == page).map(|(_, c)| *c);
                 if let Some(to) = cell_of(v.page) {
                     let from = v.morph.and_then(|m| cell_of(m.from)).unwrap_or(to);
@@ -83,14 +83,19 @@ impl Renderer {
                         _ => 0.0,
                     };
                     let ink = grey(if hot { 1.0 } else { 0.6 + 0.4 * weight }, a * nav_fade);
+                    if self.nav_labels {
+                        text(p.nav_label(), F_NAV_LABEL, nav_label_box(cell, s), center, grey(if hot { 0.92 } else { 0.45 + 0.45 * weight }, a * nav_fade))?;
+                    }
+                    let icon_box = nav_icon_box(cell, s, self.nav_labels);
                     match (weather_empty, p) {
                         (Some((ic, geoms)), Page::Weather) => {
-                            let (mx, my) = ((cell.left + cell.right) / 2.0, (cell.top + cell.bottom) / 2.0);
+                            let (mx, my) = ((icon_box.left + icon_box.right) / 2.0, (icon_box.top + icon_box.bottom) / 2.0);
+                            let half = if self.nav_labels { 7.5 } else { 8.0 };
                             let c = glass::vibrant_text(ink, self.glass);
                             let tint = (c.r, c.g, c.b);
-                            wx_icon(ic, geoms, mx - 8.0 * s, my - 8.0 * s, 16.0 * s, Some((tint, tint)), c.a, 9.0)?;
+                            wx_icon(ic, geoms, mx - half * s, my - half * s, 2.0 * half * s, Some((tint, tint)), c.a, 9.0)?;
                         }
-                        _ => text(nav_icon(p), F_ICON, cell, center, ink)?,
+                        _ => text(nav_icon(p), F_ICON, icon_box, center, ink)?,
                     }
                 }
             }

@@ -187,6 +187,7 @@ struct App {
     minimal: bool,
     hud_size: notch::HudSize,
     nav_always: bool,
+    nav_labels: bool,
     stay_over: Vec<String>,
     open_apps: bool,
     listed_apps: Vec<settings_win::AppItem>,
@@ -284,6 +285,7 @@ impl App {
         for w in &mut self.windows {
             self.look.apply(&mut w.renderer);
             w.renderer.open_apps = self.open_apps;
+            w.renderer.nav_labels = self.nav_labels;
         }
     }
 
@@ -347,6 +349,7 @@ impl App {
         let mut w = NotchWin::open(on, &self.look, self.minimal, self.hud_size)?;
         w.notch.set_live(self.live);
         w.renderer.open_apps = self.open_apps;
+        w.renderer.nav_labels = self.nav_labels;
         w.renderer.localsend = self.localsend.snapshot();
         show_usage(&mut w, &self.usage.snapshot());
         if let Some(t) = self.banner.as_ref().filter(|_| alerting) {
@@ -608,7 +611,7 @@ impl App {
     }
 
     fn settings(&self) -> system::Settings {
-        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, open_apps: self.open_apps, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone(), stay_over: self.stay_over.clone() }
+        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, nav_labels: self.nav_labels, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, open_apps: self.open_apps, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone(), stay_over: self.stay_over.clone() }
     }
 
     fn refresh_robot(&mut self) {
@@ -644,7 +647,7 @@ impl App {
         }
         w.notch.set_wide(w.lyrics_wide());
         let [pw, ph] = render::panel_size(w.page);
-        w.notch.set_panel([pw, ph + if w.renderer.nav_open { render::NAV_EXTRA } else { 0.0 }]);
+        w.notch.set_panel([pw, ph + if w.renderer.nav_open { render::nav_extra(w.renderer.nav_labels) } else { 0.0 }]);
         w.sync_bubble(want);
         let mut moving = w.notch.step(dt);
         if w.is_gone() {
@@ -1415,7 +1418,7 @@ impl App {
 
     fn hit(&self, at: usize, x: f32, y: f32) -> Option<Button> {
         let w = &self.windows[at];
-        render::hit_button(w.win.2 as f32 / 2.0, w.scale, x, y, self.track.as_ref(), w.page, self.rows(at), self.scroll(at), w.settings_open, w.lyrics_wide(), w.renderer.nav_open, self.open_apps)
+        render::hit_button(w.win.2 as f32 / 2.0, w.scale, x, y, self.track.as_ref(), w.page, self.rows(at), self.scroll(at), w.settings_open, w.lyrics_wide(), w.renderer.nav_open, w.renderer.nav_labels, self.open_apps)
     }
 
     fn update_seek(&mut self, at: usize, x: f32) {
@@ -1971,6 +1974,14 @@ impl App {
                 }
                 self.kick_all();
             }
+            Action::NavLabels => {
+                self.nav_labels = !self.nav_labels;
+                system::save_settings(self.settings());
+                for w in &mut self.windows {
+                    w.renderer.nav_labels = self.nav_labels;
+                }
+                self.kick_all();
+            }
             Action::NotchStyle(style) => self.change_look(|look| look.style = style),
             Action::Page(page) => {
                 let mask = settings_win::toggled_pages(render::pages_on(), page);
@@ -2106,6 +2117,7 @@ impl App {
             hud_size: self.hud_size,
             pages: render::pages_on(),
             nav_always: self.nav_always,
+            nav_labels: self.nav_labels,
             approve: self.approve.is_enabled(),
             volume_keys: status::taking_volume_keys(),
             activity: self.activity.enabled,
@@ -2584,7 +2596,7 @@ impl App {
                         self.set_nav(at, true);
                     } else if !self.windows[at].renderer.nav_open && hover == Some(Button::Dots) {
                         self.set_nav(at, true);
-                    } else if self.windows[at].renderer.nav_open && !render::in_nav_zone(self.windows[at].win.2 as f32 / 2.0, self.windows[at].scale, render::panel_size(self.windows[at].page)[1], x, y) {
+                    } else if self.windows[at].renderer.nav_open && !render::in_nav_zone(self.windows[at].win.2 as f32 / 2.0, self.windows[at].scale, render::panel_size(self.windows[at].page)[1], self.windows[at].renderer.nav_labels, x, y) {
                         self.set_nav(at, false);
                     }
                 }
@@ -3523,6 +3535,7 @@ fn run() -> windows::core::Result<()> {
             minimal: settings.minimal,
             hud_size: settings.hud_size,
             nav_always: settings.nav_always,
+            nav_labels: settings.nav_labels,
             stay_over: settings.stay_over.clone(),
             open_apps: settings.open_apps,
             listed_apps: Vec::new(),

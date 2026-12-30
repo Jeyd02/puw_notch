@@ -193,6 +193,13 @@ impl Page {
             Page::LocalSend => "LocalSend",
         }
     }
+
+    pub fn nav_label(self) -> &'static str {
+        match self {
+            Page::Notify => tr("Thông báo", "Alerts"),
+            _ => self.name(),
+        }
+    }
 }
 
 pub struct ListView<'a> {
@@ -485,6 +492,11 @@ fn card_bottom(panel_h: f32) -> f32 {
     panel_h - 28.0
 }
 pub const NAV_EXTRA: f32 = 15.0;
+pub const NAV_EXTRA_LABELS: f32 = 26.0;
+
+pub fn nav_extra(labels: bool) -> f32 {
+    if labels { NAV_EXTRA_LABELS } else { NAV_EXTRA }
+}
 
 fn nav_icon(page: Page) -> &'static str {
     match page {
@@ -504,26 +516,41 @@ fn nav_icon(page: Page) -> &'static str {
 const NAV_PITCH: f32 = 34.0;
 const NAV_GAP: f32 = 4.0;
 const NAV_ROW_W: f32 = 392.0;
+const NAV_CELL_H: f32 = 22.0;
+const NAV_LABEL_PITCH: f32 = 44.0;
+const NAV_LABEL_GAP: f32 = 2.0;
+const NAV_LABEL_ROW_W: f32 = 440.0;
+const NAV_LABEL_CELL_H: f32 = 33.0;
 
-fn nav_pitch(pages: usize) -> f32 {
-    NAV_PITCH.min(NAV_ROW_W / pages.max(1) as f32)
+fn nav_pitch(pages: usize, labels: bool) -> f32 {
+    let (pitch, row_w) = if labels { (NAV_LABEL_PITCH, NAV_LABEL_ROW_W) } else { (NAV_PITCH, NAV_ROW_W) };
+    pitch.min(row_w / pages.max(1) as f32)
 }
 
-fn nav_cells(cx: f32, scale: f32, ph: f32) -> Vec<(Page, D2D_RECT_F)> {
+fn nav_cells(cx: f32, scale: f32, ph: f32, labels: bool) -> Vec<(Page, D2D_RECT_F)> {
     let shown: Vec<Page> = PAGES.into_iter().filter(|p| page_shown(*p)).collect();
-    let (n, pitch) = (shown.len() as f32, nav_pitch(shown.len()));
-    let half = (pitch - NAV_GAP) / 2.0;
+    let (n, pitch) = (shown.len() as f32, nav_pitch(shown.len(), labels));
+    let (gap, h) = if labels { (NAV_LABEL_GAP, NAV_LABEL_CELL_H) } else { (NAV_GAP, NAV_CELL_H) };
+    let half = (pitch - gap) / 2.0;
     shown.into_iter().enumerate().map(|(i, p)| {
         let x = cx + (i as f32 - (n - 1.0) / 2.0) * pitch * scale;
-        (p, rect(x - half * scale, dots_y(ph) * scale, x + half * scale, (dots_y(ph) + 22.0) * scale))
+        (p, rect(x - half * scale, dots_y(ph) * scale, x + half * scale, (dots_y(ph) + h) * scale))
     }).collect()
 }
 
-pub fn in_nav_zone(cx: f32, scale: f32, ph: f32, x: f32, y: f32) -> bool {
-    let cells = nav_cells(cx, scale, ph);
+fn nav_label_box(cell: D2D_RECT_F, s: f32) -> D2D_RECT_F {
+    rect(cell.left + 1.0 * s, cell.top + 1.5 * s, cell.right - 1.0 * s, cell.top + 12.5 * s)
+}
+
+fn nav_icon_box(cell: D2D_RECT_F, s: f32, labels: bool) -> D2D_RECT_F {
+    if labels { rect(cell.left, cell.top + 12.0 * s, cell.right, cell.bottom - 1.0 * s) } else { cell }
+}
+
+pub fn in_nav_zone(cx: f32, scale: f32, ph: f32, labels: bool, x: f32, y: f32) -> bool {
+    let cells = nav_cells(cx, scale, ph, labels);
     let (Some((_, first)), Some((_, last))) = (cells.first(), cells.last()) else { return false };
     x >= first.left - 16.0 * scale && x <= last.right + 16.0 * scale
-        && y >= (dots_y(ph) - 4.0) * scale && y <= (ph + NAV_EXTRA + 10.0) * scale
+        && y >= (dots_y(ph) - 4.0) * scale && y <= (ph + nav_extra(labels) + 10.0) * scale
 }
 
 static USAGE_APPS: AtomicU8 = AtomicU8::new(0b111);
@@ -577,7 +604,7 @@ fn setting_rows(card: Card) -> &'static [(Setting, bool)] {
     }
 }
 
-pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool, open_apps: bool) -> Vec<(Button, D2D_RECT_F)> {
+pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool, nav_labels: bool, open_apps: bool) -> Vec<(Button, D2D_RECT_F)> {
     let panel_h = panel_size(page)[1];
     let wide = wide && page == Page::Music;
     let w = panel_size(page)[0] + if wide { LYRICS_EXTRA_W } else { 0.0 };
@@ -709,7 +736,7 @@ pub fn page_buttons(cx: f32, scale: f32, page: Page, rows: usize, scroll: usize,
         Page::LocalSend => out.extend(localsend_page::buttons(&r, cl, cw, rows, scroll)),
     }
     if nav_open {
-        out.extend(nav_cells(cx, scale, panel_h).into_iter().map(|(p, b)| (Button::GoPage(p), b)));
+        out.extend(nav_cells(cx, scale, panel_h, nav_labels).into_iter().map(|(p, b)| (Button::GoPage(p), b)));
     } else {
         out.push((Button::Dots, dots_zone(cx, scale, panel_h)));
     }
@@ -725,8 +752,8 @@ pub fn seek_at(cx: f32, scale: f32, x: f32, duration: u64, wide: bool) -> u64 {
     (((x - r.left) / (r.right - r.left)).clamp(0.0, 1.0) as f64 * duration as f64) as u64
 }
 
-pub fn hit_button(cx: f32, scale: f32, x: f32, y: f32, track: Option<&Track>, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool, open_apps: bool) -> Option<Button> {
-    page_buttons(cx, scale, page, rows, scroll, settings, wide, nav_open, open_apps).into_iter().find(|(b, r)| b.enabled(track)
+pub fn hit_button(cx: f32, scale: f32, x: f32, y: f32, track: Option<&Track>, page: Page, rows: usize, scroll: usize, settings: Option<Card>, wide: bool, nav_open: bool, nav_labels: bool, open_apps: bool) -> Option<Button> {
+    page_buttons(cx, scale, page, rows, scroll, settings, wide, nav_open, nav_labels, open_apps).into_iter().find(|(b, r)| b.enabled(track)
         && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(|(b, _)| b)
 }
 
@@ -796,6 +823,7 @@ const F_TIME: usize = 19;
 const F_DAY: usize = 20;
 const F_CAL: usize = 21;
 const F_CAL_BOLD: usize = 22;
+const F_NAV_LABEL: usize = 23;
 const CAL_TOP: f32 = 34.0;
 const CAL_BLOCK_H: f32 = 128.0;
 const CAL_LEFT_W: f32 = 126.0;
@@ -1169,6 +1197,7 @@ pub struct Renderer {
     pub usage_tab: usize,
     pub close_hot: bool,
     pub nav_open: bool,
+    pub nav_labels: bool,
     pub open_apps: bool,
     pub banner_prev: Option<Toast>,
     pub banner_swap: f32,
@@ -1577,7 +1606,7 @@ impl Renderer {
                 startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND,
                 lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 1.0, dashStyle: D2D1_DASH_STYLE_SOLID, dashOffset: 0.0,
             }, None)?;
-            Ok(Renderer { factory, d3d, ctx, rt, dw, wic, surface: None, liquid: None, liquid_failed: false, liquid_drawn: false, liquid_fallback: false, liquid_compact: false, liquid_lp: None, ink_settled: false, last_canvas: (0, 0, 0, 0), w: 0, h: 0, placed: (0, 0, 0, 0), notch_area: (0, 0, 0, 0), shift: 0, region: (0, 0, 0, 0), bubble_at: None, bubble_ink: 1.0, bubble_white: true, body_ink: 1.0, body_white: true, ink_at: Instant::now(), ink_now: std::cell::Cell::new(1.0), moving: false, usage: Default::default(), localsend: Default::default(), usage_tab: 0, close_hot: false, nav_open: false, open_apps: false, banner_prev: None, banner_swap: 1.0, banner_queued: 0, style: notch::Style::Ears, glass: true, glass_style: notch::GlassStyle::Raised, theme: notch::Theme::System, glass_tint: glass::DEFAULT_GLASS_TINT, glass_blur: glass::DEFAULT_GLASS_BLUR, system_light: false,
+            Ok(Renderer { factory, d3d, ctx, rt, dw, wic, surface: None, liquid: None, liquid_failed: false, liquid_drawn: false, liquid_fallback: false, liquid_compact: false, liquid_lp: None, ink_settled: false, last_canvas: (0, 0, 0, 0), w: 0, h: 0, placed: (0, 0, 0, 0), notch_area: (0, 0, 0, 0), shift: 0, region: (0, 0, 0, 0), bubble_at: None, bubble_ink: 1.0, bubble_white: true, body_ink: 1.0, body_white: true, ink_at: Instant::now(), ink_now: std::cell::Cell::new(1.0), moving: false, usage: Default::default(), localsend: Default::default(), usage_tab: 0, close_hot: false, nav_open: false, nav_labels: false, open_apps: false, banner_prev: None, banner_swap: 1.0, banner_queued: 0, style: notch::Style::Ears, glass: true, glass_style: notch::GlassStyle::Raised, theme: notch::Theme::System, glass_tint: glass::DEFAULT_GLASS_TINT, glass_blur: glass::DEFAULT_GLASS_BLUR, system_light: false,
                 owner: Owner::Pill,
                 #[cfg(test)] grab: false, #[cfg(test)] grabbed: Vec::new(), #[cfg(test)] inline_halos: false,
                 fonts: None, cover: None, cover_fade: None, cover_shadow: None, aurora_rts: RefCell::new(None), glow: (GLOW_NEUTRAL, 0.0, Instant::now()), bars: 0.0, task_switch: None, slow_frames: false, line_geoms: HashMap::new(), lyric_heights: None, lyric_motion: lyrics::Motion::default(), app_icons: HashMap::new(), img_order: VecDeque::new(), icon_loader: IconLoader::start(), morphs: RefCell::new(HashMap::new()), sun_seen: std::cell::Cell::new(None), halos: RefCell::new(Vec::new()), halo_later: std::cell::Cell::new(false), halo_lit: false, halo_shown: Instant::now(), ring: RefCell::new(None), ring_later: std::cell::Cell::new(false), halo_pass: None, halo_box: (0, 0, 0, 0), round, remade_at: None })
@@ -1974,6 +2003,7 @@ impl Renderer {
                 make(display, 52.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 make_ink(cal_fam, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 make_ink(cal_fam, 13.0, DWRITE_FONT_WEIGHT_BOLD)?,
+                make(ui, 8.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             ];
             self.fonts = Some(((scale, lang), set));
         }
@@ -3042,7 +3072,7 @@ impl Renderer {
             let rim = if liquid_rendered { RIM_SHADOW * s } else { 0.0 };
             let reach = reach.max(rim);
             let reach_below = if open > 0.0 { reach } else { CLOSED_MARGIN_BELOW * s };
-            let nh_hit = if self.nav_open && v.mode == Mode::Expanded { nh.max((panel_size(v.page)[1] + NAV_EXTRA) * s) } else { nh };
+            let nh_hit = if self.nav_open && v.mode == Mode::Expanded { nh.max((panel_size(v.page)[1] + nav_extra(self.nav_labels)) * s) } else { nh };
             let (right, bottom) = match bubble_c {
                 Some((bx, by, rx, ry)) => ((r + ear + reach).max(bx + rx + rim.max(1.0)), (gy + nh_hit + reach_below).max(gy + by + ry + rim.max(1.0))),
                 None => (r + ear + reach, gy + nh_hit + reach_below),
@@ -3142,7 +3172,7 @@ mod tests {
     #[test]
     fn the_focus_page_buttons_do_not_overlap_and_the_whole_strip_is_hittable() {
         let (cx, scale) = (300.0, 1.0);
-        let list = page_buttons(cx, scale, Page::Focus, 0, 0, None, false, false, false);
+        let list = page_buttons(cx, scale, Page::Focus, 0, 0, None, false, false, false, false);
         assert_eq!(list.iter().filter(|(b, _)| matches!(b, Button::FocusMode(_) | Button::FocusPlay | Button::FocusReset | Button::FocusSkip | Button::FocusSeg(_))).count(), 3 + 3 + 8);
         let overlap = |a: &D2D_RECT_F, b: &D2D_RECT_F| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
         let ones: Vec<_> = list.iter().filter(|(b, _)| matches!(b, Button::FocusMode(_) | Button::FocusPlay | Button::FocusReset | Button::FocusSkip)).collect();
@@ -3154,7 +3184,7 @@ mod tests {
         let mid = |b: Button| list.iter().find(|(x, _)| *x == b).map(|(_, r)| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0)).unwrap();
         for b in [Button::FocusPlay, Button::FocusReset, Button::FocusSkip, Button::FocusMode(focus::Kind::Long), Button::FocusSeg(0), Button::FocusSeg(7)] {
             let (x, y) = mid(b);
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Focus, 0, 0, None, false, false, false), Some(b));
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Focus, 0, 0, None, false, false, false, false), Some(b));
         }
         let segs = focus_segments(392.0);
         assert!(((segs[7].1 - segs[7].0) / (segs[1].1 - segs[1].0) - 3.0).abs() < 0.01);
@@ -3348,19 +3378,19 @@ mod tests {
 
     #[test]
     fn the_sun_chip_sits_beside_the_unit_capsule_and_the_x_without_touching_them() {
-        let list = page_buttons(300.0, 1.0, Page::Weather, 1, 0, None, false, false, false);
+        let list = page_buttons(300.0, 1.0, Page::Weather, 1, 0, None, false, false, false, false);
         let rect_of = |b: Button| list.iter().find(|(x, _)| *x == b).map(|(_, r)| *r).unwrap();
         let (sun, c, f, off) = (rect_of(Button::SunToggle), rect_of(Button::Unit(weather::Unit::C)), rect_of(Button::Unit(weather::Unit::F)), rect_of(Button::CityOff));
         assert!(sun.right < c.left && f.right < off.left, "left of the capsule, which is left of the x");
         assert!((sun.top - c.top).abs() < 0.01 && (sun.bottom - c.bottom).abs() < 0.01, "level with the unit chips");
         let (x, y) = ((sun.left + sun.right) / 2.0, (sun.top + sun.bottom) / 2.0);
-        assert_eq!(hit_button(300.0, 1.0, x, y, None, Page::Weather, 1, 0, None, false, false, false), Some(Button::SunToggle));
-        assert!(page_buttons(300.0, 1.0, Page::Weather, 0, 0, None, false, false, false).iter().all(|(b, _)| *b != Button::SunToggle), "no chip before there is a city");
+        assert_eq!(hit_button(300.0, 1.0, x, y, None, Page::Weather, 1, 0, None, false, false, false, false), Some(Button::SunToggle));
+        assert!(page_buttons(300.0, 1.0, Page::Weather, 0, 0, None, false, false, false, false).iter().all(|(b, _)| *b != Button::SunToggle), "no chip before there is a city");
     }
 
     #[test]
     fn the_city_search_row_exists_only_while_there_is_no_city() {
-        let has_input = |rows| page_buttons(300.0, 1.0, Page::Weather, rows, 0, None, false, false, false).iter().any(|(b, _)| *b == Button::ListInput);
+        let has_input = |rows| page_buttons(300.0, 1.0, Page::Weather, rows, 0, None, false, false, false, false).iter().any(|(b, _)| *b == Button::ListInput);
         assert!(has_input(0), "no city yet: the row to type one");
         assert!(!has_input(1), "a city is shown: the row would sit under its name");
     }
@@ -3418,7 +3448,7 @@ mod tests {
                 morph: $morph, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
                 focus: &idle_focus, health: HealthView { h: &health, now: 0, minute_of_day: 0, settings: None } } }; }
-            let cells = nav_cells(450.0, 1.0, ph);
+            let cells = nav_cells(450.0, 1.0, ph, false);
             let (from, to) = (cells.iter().find(|(p, _)| *p == Page::Music).unwrap().1, cells.iter().find(|(p, _)| *p == Page::Todo).unwrap().1);
             let (gx, gy) = (((from.right + to.left) / 2.0) as usize, ((from.top + from.bottom) / 2.0) as usize);
             let lit_in_gap = |t: Option<f32>| {
@@ -4097,12 +4127,12 @@ mod tests {
             assert_eq!(seek_at(cx, scale, seek.right + 100.0, track.duration_ms, false), 120_000);
             assert_eq!(seek_at(cx, scale, (seek.left + seek.right) / 2.0, track.duration_ms, false), 60_000);
             let (px, py) = mid(play);
-            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::PlayPause));
-            assert_eq!(hit_button(cx, scale, mid(prev).0, mid(prev).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Previous));
-            assert_eq!(hit_button(cx, scale, mid(next).0, mid(next).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Next));
-            assert_eq!(hit_button(cx, scale, mid(seek).0, mid(seek).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Seek));
-            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::Lyrics));
-            assert_eq!(hit_button(cx, scale, px, py, None, Page::Music, 0, 0, None, false, false, false), None);
+            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false, false, false), Some(Button::PlayPause));
+            assert_eq!(hit_button(cx, scale, mid(prev).0, mid(prev).1, Some(&track), Page::Music, 0, 0, None, false, false, false, false), Some(Button::Previous));
+            assert_eq!(hit_button(cx, scale, mid(next).0, mid(next).1, Some(&track), Page::Music, 0, 0, None, false, false, false, false), Some(Button::Next));
+            assert_eq!(hit_button(cx, scale, mid(seek).0, mid(seek).1, Some(&track), Page::Music, 0, 0, None, false, false, false, false), Some(Button::Seek));
+            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&track), Page::Music, 0, 0, None, false, false, false, false), Some(Button::Lyrics));
+            assert_eq!(hit_button(cx, scale, px, py, None, Page::Music, 0, 0, None, false, false, false, false), None);
             assert!(buttons(cx, scale, false).iter().all(|(_, r)| r.bottom <= dots_y(186.0) * scale));
             let left = cx - 240.0 * scale;
             let cover_right = left + (SIDE + COVER) * scale;
@@ -4110,13 +4140,13 @@ mod tests {
                 assert!(r.left > cover_right && r.right <= left + (480.0 - SIDE) * scale, "{r:?}");
             }
             assert!(shuffle.right <= prev.left && prev.right <= play.left && play.right <= next.left && next.right <= repeat.left && repeat.right <= lyr.left, "buttons must not overlap");
-            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&track), Page::Music, 0, 0, None, false, false, false), None);
+            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&track), Page::Music, 0, 0, None, false, false, false, false), None);
             let both = Track { can_shuffle: true, can_repeat: true, ..track.clone() };
-            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&both), Page::Music, 0, 0, None, false, false, false), Some(Button::Shuffle));
-            assert_eq!(hit_button(cx, scale, mid(repeat).0, mid(repeat).1, Some(&both), Page::Music, 0, 0, None, false, false, false), Some(Button::Repeat));
+            assert_eq!(hit_button(cx, scale, mid(shuffle).0, mid(shuffle).1, Some(&both), Page::Music, 0, 0, None, false, false, false, false), Some(Button::Shuffle));
+            assert_eq!(hit_button(cx, scale, mid(repeat).0, mid(repeat).1, Some(&both), Page::Music, 0, 0, None, false, false, false, false), Some(Button::Repeat));
             assert!(seek.bottom <= prev.top.min(play.top).min(lyr.top), "bar above the buttons");
             let bare = Track { lyrics: Arc::new(Vec::new()), ..track.clone() };
-            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&bare), Page::Music, 0, 0, None, false, false, false), None);
+            assert_eq!(hit_button(cx, scale, mid(lyr).0, mid(lyr).1, Some(&bare), Page::Music, 0, 0, None, false, false, false, false), None);
         }
     }
 
@@ -4128,8 +4158,8 @@ mod tests {
         for scale in [1.0, 1.5] {
             let cx = 265.0 * scale;
             let (x, y) = (cx + (-240.0 + SIDE + CLEAR_W / 2.0) * scale, (CLEAR_Y + CLEAR_H / 2.0) * scale);
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 2, 0, None, false, false, false), Some(Button::NotesClear));
-            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 0, 0, None, false, false, false), None, "nothing to clear: no button");
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 2, 0, None, false, false, false, false), Some(Button::NotesClear));
+            assert_eq!(hit_button(cx, scale, x, y, None, Page::Notify, 0, 0, None, false, false, false, false), None, "nothing to clear: no button");
         }
     }
 
@@ -4146,9 +4176,9 @@ mod tests {
             }
             let (_, play) = wide[2];
             let (px, py) = ((play.left + play.right) / 2.0, (play.top + play.bottom) / 2.0);
-            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, true, false, false), Some(Button::PlayPause));
-            assert_ne!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false, false), Some(Button::PlayPause), "the old place is no longer the button");
-            let has_arrows = |wide| page_buttons(cx, scale, Page::Music, 0, 0, None, wide, false, false).iter().any(|(b, _)| matches!(b, Button::PagePrev | Button::PageNext));
+            assert_eq!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, true, false, false, false), Some(Button::PlayPause));
+            assert_ne!(hit_button(cx, scale, px, py, Some(&track), Page::Music, 0, 0, None, false, false, false, false), Some(Button::PlayPause), "the old place is no longer the button");
+            let has_arrows = |wide| page_buttons(cx, scale, Page::Music, 0, 0, None, wide, false, false, false).iter().any(|(b, _)| matches!(b, Button::PagePrev | Button::PageNext));
             assert!(!has_arrows(true));
             assert!(has_arrows(false));
         }
@@ -4451,7 +4481,7 @@ mod tests {
     fn the_usage_tabs_share_the_content_width_evenly() {
         for mask in [0b111, 0b101, 0b010] {
             set_usage_apps(mask);
-            let tabs: Vec<D2D_RECT_F> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false, false).into_iter().filter(|(b, _)| matches!(b, Button::UsageTab(_))).map(|(_, r)| r).collect();
+            let tabs: Vec<D2D_RECT_F> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false, false, false).into_iter().filter(|(b, _)| matches!(b, Button::UsageTab(_))).map(|(_, r)| r).collect();
             set_usage_apps(0b111);
             let (first, last) = (tabs[0], tabs[tabs.len() - 1]);
             assert!((last.right - first.left - (panel_size(Page::Usage)[0] - 2.0 * SIDE)).abs() < 0.01, "row spans the content width");
@@ -4461,7 +4491,7 @@ mod tests {
 
     fn open_buttons(page: Page, wide: bool, open_apps: bool) -> Vec<(Button, D2D_RECT_F)> {
         let opens = |b: &Button| matches!(b, Button::OpenMusic | Button::OpenWeather | Button::OpenCalendar | Button::OpenClock);
-        page_buttons(410.0, 1.0, page, 1, 0, None, wide, false, open_apps).into_iter().filter(|(b, _)| opens(b)).collect()
+        page_buttons(410.0, 1.0, page, 1, 0, None, wide, false, false, open_apps).into_iter().filter(|(b, _)| opens(b)).collect()
     }
 
     #[test]
@@ -4475,10 +4505,10 @@ mod tests {
                 _ => vec![Button::OpenClock],
             };
             assert_eq!(open_buttons(page, false, true).into_iter().map(|(b, _)| b).collect::<Vec<_>>(), extra, "{page:?}");
-            let others = |on| page_buttons(410.0, 1.0, page, 1, 0, None, false, false, on).into_iter().filter(|(b, _)| !extra.contains(b)).map(|(b, r)| (b, r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>();
+            let others = |on| page_buttons(410.0, 1.0, page, 1, 0, None, false, false, false, on).into_iter().filter(|(b, _)| !extra.contains(b)).map(|(b, r)| (b, r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>();
             assert_eq!(others(false), others(true), "{page:?}: every other button stays where it was");
         }
-        assert!(page_buttons(410.0, 1.0, Page::Weather, 0, 0, None, false, false, true).iter().all(|(b, _)| *b != Button::OpenWeather), "no weather yet: nothing to click");
+        assert!(page_buttons(410.0, 1.0, Page::Weather, 0, 0, None, false, false, false, true).iter().all(|(b, _)| *b != Button::OpenWeather), "no weather yet: nothing to click");
     }
 
     #[test]
@@ -4487,15 +4517,15 @@ mod tests {
         let apart = |a: &D2D_RECT_F, b: &D2D_RECT_F| a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
         let cards = [None, Some(Card::Water), Some(Card::Sit), Some(Card::Tasks), Some(Card::TaskEdit), Some(Card::TaskDate)];
         for page in PAGES {
-            for (wide, nav_open, settings, scale) in cards.into_iter().flat_map(|c| [(false, false, c, 1.0), (true, false, c, 1.0), (false, true, c, 1.5)]) {
+            for (wide, nav_open, nav_labels, settings, scale) in cards.into_iter().flat_map(|c| [(false, false, false, c, 1.0), (true, false, false, c, 1.0), (false, true, false, c, 1.5), (false, true, true, c, 1.5)]) {
                 let (cx, rows) = (410.0 * scale, if page == Page::LocalSend { 0 } else { 4 });
-                let list = page_buttons(cx, scale, page, rows, 0, settings, wide, nav_open, true);
+                let list = page_buttons(cx, scale, page, rows, 0, settings, wide, nav_open, nav_labels, true);
                 let (opens, others): (Vec<_>, Vec<_>) = list.into_iter().partition(|(b, _)| matches!(b, Button::OpenMusic | Button::OpenWeather | Button::OpenCalendar | Button::OpenClock));
                 for (i, (open, r)) in opens.iter().enumerate() {
                     for (other, o) in others.iter().chain(&opens[i + 1..]) {
                         assert!(apart(r, o), "{page:?}: {open:?} {r:?} covers {other:?} {o:?}");
                     }
-                    let hit = |x, y| hit_button(cx, scale, x, y, Some(&track), page, rows, 0, settings, wide, nav_open, true);
+                    let hit = |x, y| hit_button(cx, scale, x, y, Some(&track), page, rows, 0, settings, wide, nav_open, nav_labels, true);
                     for (x, y) in [(r.left + 1.0, r.top + 1.0), ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), (r.right - 1.0, r.bottom - 1.0)] {
                         assert_eq!(hit(x, y), Some(*open), "{page:?}");
                     }
@@ -4503,21 +4533,21 @@ mod tests {
             }
         }
         let cover = open_buttons(Page::Music, false, true)[1].1;
-        let hit = |track| hit_button(410.0, 1.0, cover.left + 5.0, cover.top + 5.0, track, Page::Music, 0, 0, None, false, false, true);
+        let hit = |track| hit_button(410.0, 1.0, cover.left + 5.0, cover.top + 5.0, track, Page::Music, 0, 0, None, false, false, false, true);
         assert_eq!((hit(Some(&track)), hit(None)), (Some(Button::OpenMusic), None), "no song: no player to open");
     }
 
     #[test]
     fn the_limits_can_be_read_again_with_a_click_below_the_cards() {
         let (cx, w) = (410.0, panel_size(Page::Usage)[0]);
-        let list = page_buttons(cx, 1.0, Page::Usage, 0, 0, None, false, false, false);
+        let list = page_buttons(cx, 1.0, Page::Usage, 0, 0, None, false, false, false, false);
         let (_, r) = *list.iter().find(|(b, _)| *b == Button::UsageRefresh).unwrap();
         assert!((r.right - (cx + w / 2.0 - SIDE)).abs() < 0.01 && r.bottom <= dots_y(186.0) - 3.0, "level with the tabs' right end, inside the page's clip");
         for (b, o) in list.iter().filter(|(b, _)| *b != Button::UsageRefresh) {
             assert!(r.right <= o.left || o.right <= r.left || r.bottom <= o.top || o.bottom <= r.top, "{b:?}");
         }
         for open_apps in [false, true] {
-            assert_eq!(hit_button(cx, 1.0, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, None, Page::Usage, 0, 0, None, false, false, open_apps), Some(Button::UsageRefresh));
+            assert_eq!(hit_button(cx, 1.0, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, None, Page::Usage, 0, 0, None, false, false, false, open_apps), Some(Button::UsageRefresh));
         }
     }
 
@@ -4525,7 +4555,7 @@ mod tests {
     fn only_the_apps_found_get_a_tab() {
         let tabs = |mask| {
             set_usage_apps(mask);
-            let found: Vec<Button> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false, false).into_iter().map(|(b, _)| b).filter(|b| matches!(b, Button::UsageTab(_))).collect();
+            let found: Vec<Button> = page_buttons(410.0, 1.0, Page::Usage, 0, 0, None, false, false, false, false).into_iter().map(|(b, _)| b).filter(|b| matches!(b, Button::UsageTab(_))).collect();
             set_usage_apps(0b111);
             found
         };
@@ -4698,24 +4728,101 @@ mod tests {
 
     #[test]
     fn the_page_icons_close_up_when_there_are_many_so_the_row_always_fits() {
-        assert_eq!(nav_pitch(7), NAV_PITCH, "as many pages as today: the usual spacing");
-        for pages in [1, 7, 11, 14, 20, 30] {
-            assert!(nav_pitch(pages) * pages as f32 <= NAV_ROW_W + 0.01, "{pages} pages: the row is {} wide", nav_pitch(pages) * pages as f32);
+        assert_eq!(nav_pitch(7, false), NAV_PITCH, "as many pages as today: the usual spacing");
+        assert_eq!(nav_pitch(PAGES.len(), true), NAV_LABEL_PITCH, "every page of today has room for its label");
+        for (labels, row_w, gap) in [(false, NAV_ROW_W, NAV_GAP), (true, NAV_LABEL_ROW_W, NAV_LABEL_GAP)] {
+            for pages in [1, 7, 10, 11, 14, 20, 30] {
+                let row = nav_pitch(pages, labels) * pages as f32;
+                assert!(row <= row_w + 0.01, "{pages} pages: the row is {row} wide");
+            }
+            assert!(nav_pitch(14, labels) < nav_pitch(7, labels), "more pages, closer");
+            let cells = nav_cells(240.0, 1.0, 186.0, labels);
+            assert_eq!(cells.len(), PAGES.len());
+            assert!(cells.windows(2).all(|c| c[1].1.left - c[0].1.right >= gap - 0.01), "neighbouring cells never touch");
         }
-        assert!(nav_pitch(14) < nav_pitch(7), "more pages, closer");
-        let cells = nav_cells(240.0, 1.0, 186.0);
-        assert!(cells.windows(2).all(|c| c[1].1.left - c[0].1.right >= NAV_GAP - 0.01), "neighbouring cells never touch");
     }
 
     #[test]
     fn the_page_icons_sit_where_the_dots_are_with_a_thin_margin_under_them() {
         let ph = 186.0;
-        let cells = nav_cells(240.0, 1.0, ph);
-        let first = cells[0].1;
-        assert_eq!(first.top, dots_y(ph), "they open where the dots are");
-        assert_eq!(first.bottom - first.top, 22.0);
         assert_eq!(ph - (dots_y(ph) + 5.0), 7.0);
-        assert_eq!(ph + NAV_EXTRA - first.bottom, 5.0);
+        for (labels, height) in [(false, 22.0), (true, 33.0)] {
+            for (_, cell) in nav_cells(240.0, 1.0, ph, labels) {
+                assert_eq!(cell.top, dots_y(ph), "they open where the dots are");
+                assert_eq!(cell.bottom - cell.top, height);
+                assert_eq!(ph + nav_extra(labels) - cell.bottom, 5.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_labelled_page_icons_stay_clear_of_the_sides_and_the_round_corners() {
+        let [w, _, radius] = target(Mode::Expanded, false);
+        let ph = panel_size(Page::Music)[1];
+        let cells = nav_cells(w / 2.0, 1.0, ph, true);
+        let (first, last) = (cells[0].1, cells[cells.len() - 1].1);
+        assert!(first.left >= 20.0 && last.right <= w - 20.0, "{first:?} {last:?}");
+        let (dx, dy) = (radius - first.left, first.bottom - (ph + NAV_EXTRA_LABELS - radius));
+        assert!(dx.hypot(dy) <= radius, "the corner of the first cell is inside the round corner of the panel");
+    }
+
+    #[test]
+    fn the_label_and_the_icon_share_a_cell_without_leaving_it() {
+        for s in [1.0, 1.5] {
+            for (_, cell) in nav_cells(240.0 * s, s, 186.0, true) {
+                for b in [nav_label_box(cell, s), nav_icon_box(cell, s, true)] {
+                    assert!(b.left >= cell.left && b.right <= cell.right && b.top >= cell.top && b.bottom <= cell.bottom, "{b:?} in {cell:?}");
+                }
+                assert!(nav_icon_box(cell, s, false) == cell, "without labels the icon has the whole cell");
+            }
+        }
+    }
+
+    #[test]
+    fn every_page_icon_takes_its_click_and_keeps_the_row_open_with_and_without_labels() {
+        for (labels, scale) in [(false, 1.0), (false, 1.5), (true, 1.0), (true, 1.5)] {
+            let (cx, ph) = (240.0 * scale, panel_size(Page::Music)[1]);
+            let hit = |x, y| hit_button(cx, scale, x, y, None, Page::Music, 0, 0, None, false, true, labels, false);
+            let zone = |x, y| in_nav_zone(cx, scale, ph, labels, x, y);
+            let cells = nav_cells(cx, scale, ph, labels);
+            for &(page, r) in &cells {
+                let (mx, my) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                for (x, y) in [(mx, my), (r.left + 1.0, r.top + 1.0), (r.right - 1.0, r.bottom - 1.0)] {
+                    assert_eq!(hit(x, y), Some(Button::GoPage(page)));
+                    assert!(zone(x, y));
+                }
+            }
+            let (first, last) = (cells[0].1, cells[cells.len() - 1].1);
+            let below = (ph + nav_extra(labels) + 10.0) * scale;
+            assert!(zone(cx, below - 1.0) && !zone(cx, below + 1.0));
+            assert!(!zone(cx, (dots_y(ph) - 5.0) * scale));
+            assert!(!zone(first.left - 17.0 * scale, first.top) && !zone(last.right + 17.0 * scale, last.top));
+        }
+        let (label_only, cx) = (dots_y(186.0) + 30.0, 240.0);
+        let hit = |labels| hit_button(cx + 5.0, 1.0, cx, label_only, None, Page::Music, 0, 0, None, false, true, labels, false);
+        assert!(hit(false).is_none() && hit(true).is_some(), "only labelled cells reach this low");
+    }
+
+    #[test]
+    fn every_page_label_fits_its_cell_when_all_pages_are_shown() {
+        let mut renderer = Renderer::new().unwrap();
+        for lang in [Lang::En, Lang::Vi] {
+            crate::i18n::set_lang(lang);
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let fonts = renderer.fonts(scale).unwrap();
+                let cells = nav_cells(240.0 * scale, scale, 186.0, true);
+                assert_eq!(cells.len(), 10);
+                for (page, cell) in cells {
+                    let room = nav_label_box(cell, scale);
+                    let label: Vec<u16> = page.nav_label().encode_utf16().collect();
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    unsafe { renderer.dw.CreateTextLayout(&label, &fonts[F_NAV_LABEL], 10_000.0, 100.0).unwrap().GetMetrics(&mut m).unwrap() };
+                    let (wide, room) = (m.widthIncludingTrailingWhitespace / scale, (room.right - room.left) / scale);
+                    assert!(wide > 0.0 && wide <= room, "{lang:?} at {scale}: {} is {wide} wide, the cell has {room}", page.nav_label());
+                }
+            }
+        }
+        crate::i18n::set_lang(Lang::Vi);
     }
 
     #[test]

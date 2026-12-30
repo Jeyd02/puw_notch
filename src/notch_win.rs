@@ -340,7 +340,7 @@ impl NotchWin {
             return false;
         }
         let (half, h) = notch::hover_area(self.notch.size());
-        let h = if self.renderer.nav_open && self.notch.mode == Mode::Expanded { h.max(render::panel_size(self.page)[1] + render::NAV_EXTRA) } else { h };
+        let h = if self.renderer.nav_open && self.notch.mode == Mode::Expanded { h.max(render::panel_size(self.page)[1] + render::nav_extra(self.renderer.nav_labels)) } else { h };
         let (half, h) = (half * self.scale, h * self.scale);
         let cx = (self.win.0 + self.win.2 / 2) as f32;
         let (x, y) = (p.x as f32, (p.y - self.win.1) as f32);

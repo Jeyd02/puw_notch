@@ -223,6 +223,7 @@ pub struct Settings {
     pub notes_cleared: i64,
     pub pages: u16,
     pub nav_always: bool,
+    pub nav_labels: bool,
     pub sun_view: bool,
     pub activity: bool,
     pub open_apps: bool,
@@ -237,7 +238,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, nav_always: false, sun_view: false, activity: false, open_apps: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() }
+        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, nav_always: false, nav_labels: true, sun_view: false, activity: false, open_apps: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() }
     }
 }
 
@@ -329,6 +330,7 @@ fn parse_settings_json(text: &str) -> Result<Settings, String> {
         notes_cleared: number("notes_cleared").filter(|id| *id > 0).unwrap_or(base.notes_cleared),
         pages: number("pages").and_then(|n| u16::try_from(n).ok()).map(|mask| mask & ALL_PAGES).filter(|mask| *mask != 0).unwrap_or(base.pages),
         nav_always: flag("nav_always", base.nav_always),
+        nav_labels: flag("nav_labels", base.nav_labels),
         sun_view: flag("sun_view", base.sun_view),
         activity: flag("activity", base.activity),
         open_apps: flag("open_apps", base.open_apps),
@@ -413,6 +415,7 @@ fn format_settings_json(s: &Settings) -> String {
     root.set("approve", J::Bool(s.approve));
     root.set("pages", J::Num(s.pages.to_string()));
     root.set("nav_always", J::Bool(s.nav_always));
+    root.set("nav_labels", J::Bool(s.nav_labels));
     root.set("activity", J::Bool(s.activity));
     root.set("open_apps", J::Bool(s.open_apps));
     root.set("sun_view", J::Bool(s.sun_view));
@@ -685,7 +688,7 @@ mod tests {
 
     #[test]
     fn settings_file() {
-        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, nav_always: false, sun_view: false, activity: false, open_apps: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() });
+        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, nav_always: false, nav_labels: true, sun_view: false, activity: false, open_apps: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() });
         assert!(!parse_settings("glass=0\n").glass && parse_settings("minimal=0\n").glass, "glass on unless turned off");
         assert_eq!(parse_settings("theme=light\n").theme, crate::notch::Theme::Light);
         assert_eq!(parse_settings("theme=nonsense\n").theme, crate::notch::Theme::System, "an unknown tone falls back to following Windows");
@@ -741,6 +744,7 @@ mod tests {
             notes_cleared: 42,
             pages: 5,
             nav_always: true,
+            nav_labels: false,
             sun_view: true,
             activity: true,
             open_apps: true,
@@ -786,6 +790,21 @@ mod tests {
     }
 
     #[test]
+    fn the_page_icon_labels_are_on_until_turned_off() {
+        assert!(Settings::default().nav_labels);
+        assert!(parse_settings("minimal=1\nlang=en\n").nav_labels, "an old text file never had it");
+        for nav_labels in [true, false] {
+            let s = Settings { nav_labels, ..Settings::default() };
+            assert_eq!(json_of(&s).get("nav_labels").and_then(J::bool), Some(nav_labels));
+            assert_eq!(parse_settings_json(&format_settings_json(&s)), Ok(s));
+        }
+        for raw in ["0", "\"false\"", "null", "[false]", "{}"] {
+            assert!(parse_settings_json(&format!(r#"{{"nav_labels": {raw}}}"#)).unwrap().nav_labels, "{raw}");
+        }
+        assert!(parse_settings_json("{}").unwrap().nav_labels);
+    }
+
+    #[test]
     fn the_monitor_is_written_as_a_word_or_a_list_of_ids() {
         use crate::monitor::Choice;
         let shown = |monitor| json_of(&Settings { monitor, ..Settings::default() }).get("monitor").cloned().unwrap();
@@ -801,7 +820,7 @@ mod tests {
 
     #[test]
     fn the_json_file_names_every_setting_and_leaves_out_unset_ones() {
-        let always = ["version", "minimal", "lang", "robot", "volume_keys", "style", "hud_size", "approve", "pages", "nav_always", "activity", "open_apps", "sun_view", "glass", "glass_style", "theme", "glass_tint", "glass_blur", "monitor"];
+        let always = ["version", "minimal", "lang", "robot", "volume_keys", "style", "hud_size", "approve", "pages", "nav_always", "nav_labels", "activity", "open_apps", "sun_view", "glass", "glass_style", "theme", "glass_tint", "glass_blur", "monitor"];
         let keys = |s: &Settings| {
             let J::Obj(items) = json_of(s) else { panic!() };
             items.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
@@ -813,6 +832,7 @@ mod tests {
         assert_eq!(json.get("lang").and_then(J::str), Some("ja"));
         assert_eq!(json.get("hud_size").and_then(J::str), Some("xl"));
         assert_eq!(json.get("nav_always").and_then(J::bool), Some(true));
+        assert_eq!(json.get("nav_labels").and_then(J::bool), Some(false));
         assert_eq!(json.get("volume_keys").and_then(J::bool), Some(true));
         assert_eq!(json.get("open_apps").and_then(J::bool), Some(true));
         assert_eq!(json.get("glass_tint").and_then(J::num), Some("100"));
@@ -849,7 +869,7 @@ mod tests {
         assert_eq!(read("{}"), Settings::default());
         assert!(!read("{}").open_apps && !read(r#"{"open_apps": 1}"#).open_apps && read(r#"{"open_apps": true}"#).open_apps, "off unless turned on");
         assert_eq!(read(r#"{"minimal": true, "theme": "light", "later": [1]}"#), Settings { minimal: true, theme: crate::notch::Theme::Light, ..Settings::default() });
-        let wrong = r#"{"minimal": 1, "lang": "xx", "robot": "no", "style": "x", "hud_size": "huge", "approve": null, "pages": "5", "nav_always": "yes", "glass_style": 2, "theme": "x", "glass_tint": true, "glass_blur": "9", "monitor": 3, "city": "nowhere", "unit": "k", "notes_cleared": -4, "stay_over": {"code.exe": true}}"#;
+        let wrong = r#"{"minimal": 1, "lang": "xx", "robot": "no", "style": "x", "hud_size": "huge", "approve": null, "pages": "5", "nav_always": "yes", "nav_labels": 0, "glass_style": 2, "theme": "x", "glass_tint": true, "glass_blur": "9", "monitor": 3, "city": "nowhere", "unit": "k", "notes_cleared": -4, "stay_over": {"code.exe": true}}"#;
         assert_eq!(read(wrong), Settings::default());
         let far = read(r#"{"glass_tint": 250, "glass_blur": 99999, "pages": 0}"#);
         assert_eq!((far.glass_tint, far.glass_blur, far.pages), (100, 100, ALL_PAGES));
