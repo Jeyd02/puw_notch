@@ -81,6 +81,7 @@ const SETTLE_MS: u32 = 120;
 const NOTES_MAX: usize = 30;
 const CARET_MS: u32 = 530;
 const CHECK_MS: u32 = 500;
+const CHECK_IDLE_MS: u32 = 2000;
 static ACTIVITY_SHOWN: AtomicBool = AtomicBool::new(true);
 static RELAYOUT_DUE: AtomicBool = AtomicBool::new(false);
 const TRIM_TICKS: u32 = 10;
@@ -94,8 +95,8 @@ const FRAME_STALL_MS: u32 = 50;
 const TIMED_FRAME_MS: u32 = 16;
 const MAX_WAITABLES: usize = 63;
 const LIQUID_FAST_MS: u32 = 16;
-const LIQUID_IDLE_MS: u32 = 160;
-const LIQUID_BURST: Duration = Duration::from_millis(800);
+const LIQUID_IDLE_MS: u32 = 250;
+const LIQUID_BURST: Duration = Duration::from_millis(300);
 
 fn liquid_poll_ms(now: Instant, fast_until: Instant) -> u32 {
     if now < fast_until { LIQUID_FAST_MS } else { LIQUID_IDLE_MS }
@@ -112,7 +113,7 @@ fn watchdog() {
     crate::system::spawn("watchdog", || {
         let mut said = false;
         loop {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(4));
             let (beat, here) = (BEAT.load(Ordering::Relaxed), WHERE.load(Ordering::Relaxed));
             if beat == 0 {
                 continue;
@@ -208,6 +209,7 @@ struct App {
     audio: Option<audio::Audio>,
     mic_muted: Option<bool>,
     ticks: u8,
+    check_ms: u32,
     music: music::Music,
     usage: usage::Monitor,
     approve: approve::Server,
@@ -580,12 +582,28 @@ impl App {
     fn kick(&mut self, at: usize) {
         self.sync_page_work();
         self.windows[at].start_motion();
+        self.sync_check_timer();
     }
 
     fn kick_all(&mut self) {
         self.sync_page_work();
         for w in &mut self.windows {
             w.start_motion();
+        }
+        self.sync_check_timer();
+    }
+
+    fn sync_check_timer(&mut self) {
+        let playing = self.track.as_ref().is_some_and(|t| t.playing);
+        let idle = !self.focus.running()
+            && self.task_bubble.is_none()
+            && self.conn_queue.is_empty()
+            && self.approval.is_none()
+            && self.windows.iter().all(|w| w.notch.is_settled_rest() && !w.animating && !w.bars_active(playing));
+        let want = if idle { CHECK_IDLE_MS } else { CHECK_MS };
+        if want != self.check_ms {
+            self.check_ms = want;
+            unsafe { SetTimer(Some(self.host), T_CHECK, want, None) };
         }
     }
 
@@ -658,6 +676,9 @@ impl App {
         }
         w.renderer.set_moving(moving);
         self.redraw(at);
+        if !moving && !self.windows[at].in_alert() && self.banner.is_some() {
+            self.settle_banner(at);
+        }
         let w = &mut self.windows[at];
         if moving || morphing || banner_swapping || w.icons_morphing || w.bars_active(playing) || w.renderer.slow_frames {
             return;
@@ -665,10 +686,8 @@ impl App {
         w.animating = false;
         w.rested = 0;
         w.renderer.release_unseen(render::visible_page(w.notch.mode, w.hidden, w.page));
-        let at_rest = w.notch.is_settled_rest();
-        self.settle_banner(at);
-        if at_rest {
-            self.windows[at].rested = TRIM_TICKS;
+        if w.notch.is_settled_rest() {
+            w.rested = TRIM_TICKS;
             self.trim_memory(at);
         }
     }
@@ -680,7 +699,7 @@ impl App {
         }
         w.end_banner_swap();
         w.renderer.forget_morph("banner");
-        if self.approval.is_none() && !self.windows.iter().any(|w| w.in_alert() || w.animating) {
+        if self.approval.is_none() && !self.windows.iter().any(|w| w.in_alert() || !w.notch.is_settled()) {
             self.banner = None;
             self.banner_paused = false;
             self.activity.forget();
@@ -997,17 +1016,27 @@ impl App {
         mark(2, &mut lap);
         let playing = self.track.as_ref().is_some_and(|t| t.playing);
         let ring_due = self.focus.running() && self.ticks % 2 == 0;
+        let step = (self.check_ms / CHECK_MS).max(1);
         let mut stale = Vec::with_capacity(self.windows.len());
         for at in 0..self.windows.len() {
             let ring_moved = ring_due && !self.focus_ring_only(at);
             let w = &mut self.windows[at];
             let open = w.notch.mode == Mode::Expanded;
-            stale.push(changed || ring_moved || (open && playing && w.page == Page::Music));
+            stale.push(changed || ring_moved || (open && playing && w.page == Page::Music) || (w.in_alert() && self.approval.is_some()));
             let resting = w.notch.is_settled_rest();
-            let page_still = open && !w.animating && w.notch.is_settled();
-            w.rested = if resting || page_still { w.rested.saturating_add(1) } else { 0 };
-            if trim_due(w.rested, if resting { TRIM_TICKS } else { PAGE_TRIM_TICKS }) {
-                self.trim_memory(at);
+            let open_still = matches!(w.notch.mode, Mode::Expanded | Mode::Alert) && !w.animating && w.notch.is_settled();
+            if resting || open_still {
+                let target = if resting { TRIM_TICKS } else { PAGE_TRIM_TICKS };
+                let mut trim = false;
+                for _ in 0..step {
+                    w.rested = w.rested.saturating_add(1);
+                    trim |= trim_due(w.rested, target);
+                }
+                if trim {
+                    self.trim_memory(at);
+                }
+            } else {
+                w.rested = 0;
             }
         }
         self.check_screens();
@@ -1042,6 +1071,7 @@ impl App {
                 self.redraw(at);
             }
         }
+        self.sync_check_timer();
     }
 
     fn pause_banner(&mut self, at: usize) {
@@ -3515,6 +3545,7 @@ fn run() -> windows::core::Result<()> {
             audio: audio::Audio::new(),
             mic_muted: None,
             ticks: 0,
+            check_ms: CHECK_MS,
             music: music::Music::start(host),
             usage: usage::Monitor::start(host),
             approve: {

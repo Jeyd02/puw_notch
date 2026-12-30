@@ -426,23 +426,25 @@ fn system(m: &Model) -> Vec<Item> {
             multi: false,
             action: Action::MonitorPrimary,
         },
-        Item::Pick {
+    ];
+    if m.monitors.len() > 1 || m.monitor != monitor::Choice::Primary || m.monitor_missing || m.monitor_fallback {
+        items.push(Item::Pick {
             label: tr("Tất cả màn hình", "All displays").into(),
             note: Some(tr("Hiện trên mọi màn hình đang kết nối", "Show on every connected monitor").into()),
             glyph: Some(ICON_DISPLAY),
             on: m.monitor == monitor::Choice::All,
             multi: false,
             action: Action::MonitorAll,
-        },
-    ];
-    items.extend(m.monitors.iter().enumerate().map(|(i, mon)| Item::Pick {
-        label: mon.label.clone(),
-        note: mon.note.clone(),
-        glyph: Some(ICON_DISPLAY),
-        on: m.monitor.contains(&mon.id),
-        multi: true,
-        action: Action::Monitor(i),
-    }));
+        });
+        items.extend(m.monitors.iter().enumerate().map(|(i, mon)| Item::Pick {
+            label: mon.label.clone(),
+            note: mon.note.clone(),
+            glyph: Some(ICON_DISPLAY),
+            on: m.monitor.contains(&mon.id),
+            multi: true,
+            action: Action::Monitor(i),
+        }));
+    }
     if m.monitor_fallback {
         items.push(Item::Notice { text: tr("Màn hình đã chọn đang ngắt kết nối. Tạm hiện ở màn hình chính cho đến khi kết nối lại.", "Saved monitor is disconnected. Showing on the primary display until it returns.").into(), error: false });
     } else if m.monitor_missing {
@@ -886,6 +888,18 @@ mod tests {
         (m.monitor, m.monitor_fallback) = (chosen(&["gone", SIDE_ID]), false);
         assert_eq!(ticked(&m), [false, false, false, true]);
         assert!(matches!(&notices(&m)[..], [text] if text.contains("Sẽ dùng lại")), "shown on the others meanwhile");
+    }
+
+    #[test]
+    fn a_single_monitor_shows_only_primary_until_another_is_connected() {
+        let mut m = model();
+        m.monitors.truncate(1);
+        assert_eq!(picks(&m), [("Màn hình chính".to_string(), true, false, Action::MonitorPrimary)]);
+        (m.monitor, m.monitor_missing) = (chosen(&["gone"]), true);
+        let actions: Vec<Action> = picks(&m).into_iter().map(|p| p.3).collect();
+        assert_eq!(actions, [Action::MonitorPrimary, Action::MonitorAll, Action::Monitor(0)], "a way back from the missing monitor");
+        (m.monitor, m.monitor_missing) = (monitor::Choice::All, false);
+        assert_eq!(ticked(&m), [false, true, false], "the saved choice stays visible");
     }
 
     #[test]
