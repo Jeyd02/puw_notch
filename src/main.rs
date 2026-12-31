@@ -33,6 +33,7 @@ mod todo;
 mod usage;
 mod usb;
 mod weather;
+mod wireferry;
 mod activity;
 
 use std::cell::RefCell;
@@ -190,6 +191,8 @@ struct App {
     nav_labels: bool,
     stay_over: Vec<String>,
     open_apps: bool,
+    share_localsend: bool,
+    share_wireferry: bool,
     listed_apps: Vec<settings_win::AppItem>,
     live: bool,
     work: OpenWork,
@@ -611,7 +614,7 @@ impl App {
     }
 
     fn settings(&self) -> system::Settings {
-        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, nav_labels: self.nav_labels, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, open_apps: self.open_apps, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone(), stay_over: self.stay_over.clone() }
+        system::Settings { pages: render::pages_on(), nav_always: self.nav_always, nav_labels: self.nav_labels, minimal: self.minimal, lang: i18n::lang(), robot: self.robot_on, volume_keys: status::taking_volume_keys(), style: self.look.style, hud_size: self.hud_size, approve: self.approve.is_enabled(), place: self.wx.place.clone(), unit: self.unit_chosen.then_some(self.unit), sun_view: self.sun_view, notes_cleared: self.notifications.cleared(), activity: self.activity.enabled, open_apps: self.open_apps, share_localsend: self.share_localsend, share_wireferry: self.share_wireferry, glass: self.look.glass, glass_style: self.look.glass_style, theme: self.look.theme, glass_tint: self.look.glass_tint, glass_blur: self.look.glass_blur, monitor: self.monitor_choice.clone(), stay_over: self.stay_over.clone() }
     }
 
     fn refresh_robot(&mut self) {
@@ -1620,7 +1623,11 @@ impl App {
             }
             Button::LsClear => self.localsend.clear_queue(),
             Button::LsRefresh => self.localsend.refresh(),
-            Button::LsSend(i) => self.localsend.send_to(i),
+            Button::LsSend(i) => {
+                if let Some(dev) = self.windows[at].renderer.localsend.devices.get(i) {
+                    self.localsend.send_to(dev.protocol, &dev.id);
+                }
+            }
             Button::LsAccept => self.localsend.respond_incoming(true),
             Button::LsDecline => self.localsend.respond_incoming(false),
             Button::LsCancel => self.localsend.cancel_transfer(),
@@ -1629,6 +1636,9 @@ impl App {
             },
             Button::LsPlayStore => unsafe {
                 ShellExecuteW(None, w!("open"), w!("https://play.google.com/store/apps/details?id=org.localsend.localsend_app"), None, None, SW_SHOWNORMAL);
+            },
+            Button::WfDownload => unsafe {
+                ShellExecuteW(None, w!("open"), w!("https://github.com/d-ranjan/wireferry/releases"), None, None, SW_SHOWNORMAL);
             },
             Button::TaskDueOpen => {
                 if let Some(i) = render::picked(self.windows[at].task_sel, self.tasks.items.len()) {
@@ -1948,6 +1958,20 @@ impl App {
         action
     }
 
+    fn apply_sharing(&mut self) {
+        self.localsend.set_protocols(self.share_localsend, self.share_wireferry);
+        self.show_sharing();
+        system::save_settings(self.settings());
+        self.kick_all();
+    }
+
+    fn show_sharing(&mut self) {
+        let snap = self.localsend.snapshot();
+        for w in &mut self.windows {
+            w.renderer.localsend = snap.clone();
+        }
+    }
+
     fn apply_setting(&mut self, action: settings_win::Action) {
         use settings_win::Action;
         match action {
@@ -2020,6 +2044,14 @@ impl App {
                 self.apply_look();
                 system::save_settings(self.settings());
                 self.kick_all();
+            }
+            Action::ShareLocalSend => {
+                self.share_localsend = !self.share_localsend;
+                self.apply_sharing();
+            }
+            Action::ShareWireFerry => {
+                self.share_wireferry = !self.share_wireferry;
+                self.apply_sharing();
             }
             Action::Glass => {
                 self.rest_anew();
@@ -2122,6 +2154,8 @@ impl App {
             volume_keys: status::taking_volume_keys(),
             activity: self.activity.enabled,
             open_apps: self.open_apps,
+            share_localsend: self.share_localsend,
+            share_wireferry: self.share_wireferry,
             autostart: system::autostart_enabled(),
             lang: i18n::lang(),
             hooks: hooks::Env::real().map_or([false; 4], |env| hooks::ALL.map(|h| hooks::is_on(&env, h))),
@@ -2458,7 +2492,7 @@ impl App {
                 }
                 if let Some((title, body, open_dir)) = self.localsend.take_done_banner() {
                     let toast = Toast {
-                        app: "LocalSend".into(),
+                        app: title.clone(),
                         title,
                         body,
                         level: None,
@@ -2472,10 +2506,8 @@ impl App {
                     };
                     self.show_banner(toast, ALERT_MS);
                 }
-                let snap = self.localsend.snapshot();
-                for w in &mut self.windows {
-                    w.renderer.localsend = snap.clone();
-                }
+                self.localsend.recheck_idle();
+                self.show_sharing();
                 self.kick_all();
                 return Some(LRESULT(0));
             }
@@ -3538,6 +3570,8 @@ fn run() -> windows::core::Result<()> {
             nav_labels: settings.nav_labels,
             stay_over: settings.stay_over.clone(),
             open_apps: settings.open_apps,
+            share_localsend: settings.share_localsend,
+            share_wireferry: settings.share_wireferry,
             listed_apps: Vec::new(),
             live: false,
             work: OpenWork::default(),
@@ -3615,6 +3649,7 @@ fn run() -> windows::core::Result<()> {
             localsend: localsend::LocalSend::new(host),
             picker_from: None,
         };
+        app.localsend.set_protocols(settings.share_localsend, settings.share_wireferry);
         app.refresh_audio();
         let _ = RegisterPowerSettingNotification(HANDLE(host.0), &status::VIDEO_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
         status::take_volume_keys(settings.volume_keys);

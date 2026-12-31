@@ -142,6 +142,8 @@ pub enum Action {
     VolumeKeys,
     Activity,
     OpenApps,
+    ShareLocalSend,
+    ShareWireFerry,
     StayOver(usize),
     Autostart,
     MonitorPrimary,
@@ -192,6 +194,8 @@ pub struct Model {
     pub volume_keys: bool,
     pub activity: bool,
     pub open_apps: bool,
+    pub share_localsend: bool,
+    pub share_wireferry: bool,
     pub autostart: bool,
     pub lang: Lang,
     pub hooks: [bool; 4],
@@ -383,6 +387,9 @@ fn features(m: &Model) -> Vec<Item> {
         Item::Switch { label: tr("Ẩn bảng âm lượng của Windows", "Hide Windows volume popup"), note: Some(tr("Chỉ hiện banner âm lượng của notch", "Only the notch shows the volume banner")), glyph: Some("\u{E767}"), on: m.volume_keys, action: Action::VolumeKeys },
         Item::Switch { label: tr("Tác vụ nền trực tiếp", "Live activities"), note: Some(tr("Tải file, sao chép và các việc đang chạy", "File downloads, copies and other running jobs")), glyph: Some("\u{E896}"), on: m.activity, action: Action::Activity },
         Item::Switch { label: tr("Mở ứng dụng nguồn khi bấm", "Open source apps on click"), note: Some(tr("Bấm vào nhạc, thời tiết, lịch, đồng hồ hoặc tác vụ để mở app", "Click music, weather, calendar, clock or activities to open their app")), glyph: Some("\u{E8A7}"), on: m.open_apps, action: Action::OpenApps },
+        Item::Heading { text: tr("Chia sẻ gần đây", "Nearby sharing"), aside: None },
+        Item::Switch { label: "LocalSend", note: Some(tr("Tìm và chia sẻ với thiết bị LocalSend cùng Wi-Fi", "Discover and share with LocalSend devices on your Wi-Fi")), glyph: Some("\u{E72D}"), on: m.share_localsend, action: Action::ShareLocalSend },
+        Item::Switch { label: "WireFerry", note: Some(tr("Tìm và chia sẻ với thiết bị WireFerry cùng Wi-Fi", "Discover and share with WireFerry devices on your Wi-Fi")), glyph: Some("\u{E72D}"), on: m.share_wireferry, action: Action::ShareWireFerry },
     ];
     items.extend([
         Item::Heading { text: tr("Kết nối với app AI", "Connect AI apps"), aside: None },
@@ -807,7 +814,7 @@ mod tests {
     const SIDE_ID: &str = r"\\?\DISPLAY#ACR0B0E#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
     fn model() -> Model {
-        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, nav_labels: true, approve: true, volume_keys: false, activity: false, open_apps: false, autostart: true, lang: Lang::Vi, hooks: [false; 4], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false, stay_over: Vec::new(), stay_over_apps: three_apps() }
+        Model { minimal: false, robot: true, glass: true, glass_style: GlassStyle::Raised, theme: Theme::System, glass_tint: 50, glass_blur: 50, glass_alpha: 0.41, style: Style::Ears, hud_size: HudSize::Normal, pages: 0x3FF & !Page::Usage.bit(), nav_always: false, nav_labels: true, approve: true, volume_keys: false, activity: false, open_apps: false, share_localsend: true, share_wireferry: true, autostart: true, lang: Lang::Vi, hooks: [false; 4], hook_error: None, monitor: monitor::Choice::Primary, monitors: two_monitors(), monitor_missing: false, monitor_fallback: false, stay_over: Vec::new(), stay_over_apps: three_apps() }
     }
 
     fn two_monitors() -> Vec<MonitorItem> {
@@ -939,6 +946,24 @@ mod tests {
             }
             let connected: Vec<bool> = placed.iter().filter_map(|p| match p.item { Item::Switch { on, action: Action::Connect(_), .. } => Some(on), _ => None }).collect();
             assert_eq!(connected, [false, on, false, false], "each switch shows its own hook");
+        }
+    }
+
+    #[test]
+    fn nearby_sharing_has_its_own_switch_for_each_protocol_between_the_extras_and_the_ai_apps() {
+        let mut m = model();
+        for (localsend, wireferry) in [(true, true), (false, true), (true, false)] {
+            (m.share_localsend, m.share_wireferry) = (localsend, wireferry);
+            let placed = place(section_items(Section::Features, &m));
+            let at = placed.iter().position(|p| matches!(p.item, Item::Heading { text: "Chia sẻ gần đây", .. })).unwrap();
+            assert_eq!(placed[at - 1].targets[0].1, Action::OpenApps);
+            assert!(matches!(placed[at + 3].item, Item::Heading { text: "Kết nối với app AI", .. }));
+            for (row, name, shown, action) in [(&placed[at + 1], "LocalSend", localsend, Action::ShareLocalSend), (&placed[at + 2], "WireFerry", wireferry, Action::ShareWireFerry)] {
+                assert!(matches!(row.item, Item::Switch { label, note: Some(_), on, .. } if label == name && on == shown), "{name}");
+                for x in [row.rect.x + 10.0, row.rect.x + row.rect.w - 20.0] {
+                    assert_eq!(hit_at(Section::Features, &m, x, row.rect.y + row.rect.h / 2.0, 0.0, false), Some(action));
+                }
+            }
         }
     }
 

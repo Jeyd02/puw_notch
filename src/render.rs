@@ -190,7 +190,7 @@ impl Page {
             Page::Usage => tr("Giới hạn", "Limits"),
             Page::Calendar => tr("Lịch", "Calendar"),
             Page::Task => tr("Task", "Task"),
-            Page::LocalSend => "LocalSend",
+            Page::LocalSend => tr("Chia sẻ", "Share"),
         }
     }
 
@@ -295,6 +295,7 @@ pub enum Button {
     LsCancel,
     LsAppStore,
     LsPlayStore,
+    WfDownload,
     OpenMusic,
     OpenWeather,
     OpenCalendar,
@@ -4964,16 +4965,18 @@ mod tests {
                 renderer.grab = true;
                 renderer.nav_open = nav;
                 if name == "page-localsend" {
-                    use crate::localsend::{Device, DeviceType, Snapshot};
+                    use crate::localsend::{Device, DeviceType, Protocol, Snapshot};
                     let now = Instant::now();
                     renderer.localsend = Snapshot {
                         devices: vec![
-                            Device { id: "d1".into(), alias: tl("iPhone của Minh", "Alex's iPhone").into(), model: "iPhone".into(), device_type: DeviceType::Mobile, ip: "192.168.1.14".into(), port: 53317, https: true, last_seen: now },
-                            Device { id: "d2".into(), alias: "MacBook Air".into(), model: "macOS".into(), device_type: DeviceType::Desktop, ip: "192.168.1.22".into(), port: 53317, https: true, last_seen: now },
+                            Device { id: "d1".into(), alias: tl("iPhone của Minh", "Alex's iPhone").into(), model: "iPhone".into(), device_type: DeviceType::Mobile, ip: "192.168.1.14".into(), port: 53317, https: true, last_seen: now, protocol: Protocol::LocalSend, version: "2.1".into(), addrs: Vec::new() },
+                            Device { id: "d2".into(), alias: "MacBook Air".into(), model: "macOS".into(), device_type: DeviceType::Desktop, ip: "192.168.1.22".into(), port: 41818, https: false, last_seen: now, protocol: Protocol::WireFerry, version: "0.2.1".into(), addrs: vec![([192, 168, 1, 22], 41818).into()] },
                         ],
                         queued: Vec::new(),
                         incoming: None,
                         transfer: None,
+                        localsend_on: true,
+                        wireferry_on: true,
                     };
                 }
                 for _ in 0..90 {

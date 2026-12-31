@@ -15,6 +15,7 @@ windows-numerics = "0.2"
 windows-core = "0.61"
 # Already pulled in by `windows`; WinRT collections (IIterable) live here since 0.61.
 windows-collections = "0.2"
+snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 
 [dependencies.windows]
 version = "0.61"
@@ -68,6 +69,8 @@ features = [
     "Web_Http_Headers",
     "Win32_Networking_WinInet",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
     "Data_Json",
     "Win32_Graphics_Imaging",
     "Win32_Devices_DeviceAndDriverInstallation",

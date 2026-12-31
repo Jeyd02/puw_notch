@@ -1,10 +1,12 @@
 use super::*;
-use crate::localsend::{format_bytes, Snapshot};
+use crate::localsend::{format_bytes, Device, QueuedItem, Snapshot};
 
 const LEFT_W: f32 = 180.0;
 const RIGHT_X: f32 = 188.0;
 const INSET: f32 = 8.0;
 const BADGE_Y: f32 = TOP_Y + 84.5;
+const BADGE_H: f32 = 25.0;
+const DOWNLOAD_W: f32 = 116.0;
 const TOP_Y: f32 = 36.0;
 const BOT_Y: f32 = 156.0;
 const MAX_DEVICES: usize = 3;
@@ -24,6 +26,8 @@ pub(super) fn buttons(
     let has_queued = (mask & 1) != 0;
     let has_transfer = (mask & 2) != 0;
     let has_incoming = (mask & 4) != 0;
+    let localsend_on = (mask & 8) != 0;
+    let wireferry_on = (mask & 16) != 0;
     let mut out = Vec::new();
 
     if has_transfer {
@@ -45,13 +49,16 @@ pub(super) fn buttons(
     } else {
         out.push((Button::LsRefresh, r(rx + rw - 30.0, TOP_Y + 5.0, 22.0, 20.0)));
         if devices == 0 {
-            let bh = 25.0;
-            let aw = 75.0;
-            let gw = 85.0;
-            let gap = 8.0;
-            let sx = rx + (rw - (aw + gap + gw)) * 0.5;
-            out.push((Button::LsAppStore, r(sx, BADGE_Y, aw, bh)));
-            out.push((Button::LsPlayStore, r(sx + aw + gap, BADGE_Y, gw, bh)));
+            if localsend_on {
+                let aw = 75.0;
+                let gw = 85.0;
+                let gap = 8.0;
+                let sx = rx + (rw - (aw + gap + gw)) * 0.5;
+                out.push((Button::LsAppStore, r(sx, BADGE_Y, aw, BADGE_H)));
+                out.push((Button::LsPlayStore, r(sx + aw + gap, BADGE_Y, gw, BADGE_H)));
+            } else if wireferry_on {
+                out.push((Button::WfDownload, r(rx + (rw - DOWNLOAD_W) * 0.5, BADGE_Y, DOWNLOAD_W, BADGE_H)));
+            }
         } else {
             for i in 0..devices.min(MAX_DEVICES) {
                 out.push((
@@ -66,6 +73,39 @@ pub(super) fn buttons(
 
 fn queued_label(count: usize) -> String {
     fill(if count == 1 { tr("{0} tệp", "{0} item") } else { tr("{0} tệp", "{0} items") }, &[&count])
+}
+
+fn size_label(item: &QueuedItem) -> String {
+    if item.text.is_some() {
+        tr("Chữ", "Text").into()
+    } else if item.is_dir {
+        tr("Thư mục", "Folder").into()
+    } else {
+        format_bytes(item.size)
+    }
+}
+
+fn device_label(dev: &Device) -> String {
+    let base = if dev.model.is_empty() { dev.device_type.label() } else { dev.model.as_str() };
+    format!("{base} · {}", dev.protocol.name())
+}
+
+fn empty_hint(localsend_on: bool, wireferry_on: bool) -> &'static str {
+    match (localsend_on, wireferry_on) {
+        (true, true) => tr("Mở LocalSend hoặc WireFerry cùng Wi-Fi", "Open LocalSend or WireFerry on the same Wi-Fi"),
+        (true, false) => tr("Mở LocalSend cùng Wi-Fi", "Open LocalSend on the same Wi-Fi"),
+        (false, true) => tr("Mở WireFerry cùng Wi-Fi", "Open WireFerry on the same Wi-Fi"),
+        (false, false) => tr("Bật LocalSend hoặc WireFerry trong Cài đặt", "Turn on LocalSend or WireFerry in Settings"),
+    }
+}
+
+fn hint_lines(hint: &str, fits: bool) -> (&str, &str) {
+    let middle = hint.len() / 2;
+    let gap = hint.match_indices(' ').map(|(at, _)| at).min_by_key(|at| at.abs_diff(middle));
+    match gap {
+        Some(at) if !fits => (&hint[..at], &hint[at + 1..]),
+        _ => (hint, ""),
+    }
 }
 
 impl Renderer {
@@ -206,7 +246,7 @@ impl Renderer {
                     let y = (TOP_Y + 28.0 + i as f32 * 28.0) * s;
                     let row_r = rect(cl + 8.0 * s, y, cl + (LEFT_W - 8.0) * s, y + 24.0 * s);
                     rt.FillRoundedRectangle(&rounded(row_r, 8.0 * s), &self.brush(grey(1.0, a * 0.09))?);
-                    let sz = if item.text.is_some() { "Text".into() } else { format_bytes(item.size) };
+                    let sz = size_label(item);
                     let size_left = row_r.right - 8.0 * s - width(&sz, F_LABEL);
                     text(
                         &item.name,
@@ -275,7 +315,7 @@ impl Renderer {
                     format!("{} ({})", fill(tr("{0} tệp", "{0} files"), &[&inc.file_count]), format_bytes(inc.total_bytes))
                 };
                 text(
-                    &desc,
+                    &format!("{} · {desc}", inc.protocol.name()),
                     F_LABEL,
                     rect(card.left + 12.0 * s, card.top + 34.0 * s, card.right - 10.0 * s, card.bottom - 6.0 * s),
                     lead,
@@ -320,13 +360,11 @@ impl Renderer {
                         center,
                         grey(1.0, a * 0.85),
                     )?;
-                    text(
-                        tr("Mở LocalSend cùng Wi-Fi", "Open LocalSend on the same Wi-Fi"),
-                        F_LABEL,
-                        rect(rx, (TOP_Y + 50.0) * s, cr, (TOP_Y + 66.0) * s),
-                        center,
-                        grey(1.0, a * 0.45),
-                    )?;
+                    let hint = empty_hint(snap.localsend_on, snap.wireferry_on);
+                    let (first, second) = hint_lines(hint, width(hint, F_LABEL) <= cr - rx - 2.0 * INSET * s);
+                    for (line, y) in [(first, TOP_Y + 49.0), (second, TOP_Y + 63.0)] {
+                        text(line, F_LABEL, rect(rx, y * s, cr, (y + 18.0) * s), center, grey(1.0, a * 0.45))?;
+                    }
                     for ((btn, bmp), lbl) in [
                         ((Button::LsAppStore, &badges[0]), "App Store"),
                         ((Button::LsPlayStore, &badges[1]), tr("CH Play", "Google Play")),
@@ -358,6 +396,14 @@ impl Renderer {
                             }
                         }
                     }
+                    if let Some(br) = rect_of(Button::WfDownload) {
+                        let hot = hovered == Some(Button::WfDownload);
+                        rt.FillRoundedRectangle(
+                            &rounded(br, (br.bottom - br.top) / 2.0),
+                            &self.brush(grey(1.0, a * if hot { 0.28 } else { 0.18 }))?,
+                        );
+                        text("WireFerry", F_LABEL, br, center, grey(1.0, a))?;
+                    }
                 } else {
                     for (i, dev) in snap.devices.iter().take(MAX_DEVICES).enumerate() {
                         if let Some(dr) = rect_of(Button::LsSend(i)) {
@@ -388,9 +434,8 @@ impl Renderer {
                                 lead,
                                 grey(1.0, a),
                             )?;
-                            let sub = if dev.model.is_empty() { dev.device_type.label() } else { dev.model.as_str() };
                             text(
-                                sub,
+                                &device_label(dev),
                                 F_LABEL,
                                 rect(dr.left + 33.0 * s, dr.top + 14.0 * s, name_right, dr.bottom),
                                 lead,
@@ -430,5 +475,55 @@ mod tests {
         assert_eq!([1, 2].map(queued_label), ["1 tệp", "2 tệp"]);
         crate::i18n::set_lang(crate::i18n::Lang::En);
         assert_eq!([1, 2].map(queued_label), ["1 item", "2 items"]);
+    }
+
+    fn right_side(devices: usize, mask: usize) -> Vec<(Button, D2D_RECT_F)> {
+        let at = |x: f32, y: f32, w: f32, h: f32| rect(x, y, x + w, y + h);
+        buttons(&at, 10.0, 400.0, devices, mask).into_iter().filter(|(_, r)| r.left >= 10.0 + RIGHT_X).collect()
+    }
+
+    #[test]
+    fn an_empty_list_offers_the_apps_of_the_protocols_that_are_on() {
+        let shown = |mask| right_side(0, mask).into_iter().map(|(b, _)| b).collect::<Vec<_>>();
+        let stores = [Button::LsRefresh, Button::LsAppStore, Button::LsPlayStore];
+        assert_eq!(shown(8 | 16), stores);
+        assert_eq!(shown(8), stores);
+        assert_eq!(shown(16), [Button::LsRefresh, Button::WfDownload]);
+        assert_eq!(shown(0), [Button::LsRefresh]);
+        assert_eq!(shown(4 | 16), [Button::LsAccept, Button::LsDecline], "an offer takes the whole card");
+        let r = right_side(0, 16)[1].1;
+        let middle = 10.0 + RIGHT_X + (400.0 - RIGHT_X) / 2.0;
+        assert_eq!((r.right - r.left, r.bottom - r.top, r.top), (116.0, 25.0, BADGE_Y));
+        assert!(((r.left + r.right) / 2.0 - middle).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_hint_too_long_for_the_card_breaks_near_its_middle() {
+        let hint = "Open LocalSend or WireFerry on the same Wi-Fi";
+        assert_eq!(hint_lines(hint, true), (hint, ""));
+        assert_eq!(hint_lines(hint, false), ("Open LocalSend or", "WireFerry on the same Wi-Fi"));
+        assert_eq!(hint_lines("无空格", false), ("无空格", ""));
+    }
+
+    #[test]
+    fn found_devices_replace_the_downloads_whatever_is_on() {
+        for on in [0, 8, 16, 8 | 16] {
+            let shown = |devices| right_side(devices, on).into_iter().map(|(b, _)| b).collect::<Vec<_>>();
+            assert_eq!(shown(2), [Button::LsRefresh, Button::LsSend(0), Button::LsSend(1)]);
+            assert_eq!(shown(9).len(), 1 + MAX_DEVICES);
+        }
+    }
+
+    #[test]
+    fn rows_name_folders_texts_and_the_protocol_of_a_device() {
+        use crate::localsend::{DeviceType, Protocol};
+        let item = |text: Option<&str>, is_dir| QueuedItem { name: "x".into(), size: 2048, path: None, text: text.map(String::from), is_dir };
+        assert_eq!([item(Some("a"), false), item(None, true), item(None, false)].map(|i| size_label(&i)), ["Chữ", "Thư mục", "2 KB"]);
+        let mut dev = Device { id: "a".into(), alias: "A".into(), model: "macOS".into(), device_type: DeviceType::Desktop, ip: String::new(), port: 1, https: false, last_seen: Instant::now(), protocol: Protocol::WireFerry, version: String::new(), addrs: Vec::new() };
+        assert_eq!(device_label(&dev), "macOS · WireFerry");
+        (dev.model, dev.protocol) = (String::new(), Protocol::LocalSend);
+        assert_eq!(device_label(&dev), "Desktop · LocalSend");
+        let hints = [(true, true), (true, false), (false, true), (false, false)].map(|(l, w)| empty_hint(l, w));
+        assert!(hints.iter().enumerate().all(|(i, hint)| !hints[..i].contains(hint)));
     }
 }

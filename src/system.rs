@@ -227,6 +227,8 @@ pub struct Settings {
     pub sun_view: bool,
     pub activity: bool,
     pub open_apps: bool,
+    pub share_localsend: bool,
+    pub share_wireferry: bool,
     pub glass: bool,
     pub glass_style: crate::notch::GlassStyle,
     pub theme: crate::notch::Theme,
@@ -238,7 +240,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, nav_always: false, nav_labels: true, sun_view: false, activity: false, open_apps: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() }
+        Settings { minimal: false, lang: crate::i18n::Lang::Vi, robot: true, volume_keys: false, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: ALL_PAGES, nav_always: false, nav_labels: true, sun_view: false, activity: false, open_apps: false, share_localsend: true, share_wireferry: true, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() }
     }
 }
 
@@ -334,6 +336,8 @@ fn parse_settings_json(text: &str) -> Result<Settings, String> {
         sun_view: flag("sun_view", base.sun_view),
         activity: flag("activity", base.activity),
         open_apps: flag("open_apps", base.open_apps),
+        share_localsend: flag("share_localsend", base.share_localsend),
+        share_wireferry: flag("share_wireferry", base.share_wireferry),
         glass: flag("glass", base.glass),
         glass_style: text("glass_style").and_then(crate::notch::GlassStyle::from_tag).unwrap_or(base.glass_style),
         theme: text("theme").and_then(crate::notch::Theme::from_tag).unwrap_or(base.theme),
@@ -418,6 +422,8 @@ fn format_settings_json(s: &Settings) -> String {
     root.set("nav_labels", J::Bool(s.nav_labels));
     root.set("activity", J::Bool(s.activity));
     root.set("open_apps", J::Bool(s.open_apps));
+    root.set("share_localsend", J::Bool(s.share_localsend));
+    root.set("share_wireferry", J::Bool(s.share_wireferry));
     root.set("sun_view", J::Bool(s.sun_view));
     root.set("glass", J::Bool(s.glass));
     root.set("glass_style", text(s.glass_style.tag()));
@@ -688,7 +694,7 @@ mod tests {
 
     #[test]
     fn settings_file() {
-        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, nav_always: false, nav_labels: true, sun_view: false, activity: false, open_apps: false, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() });
+        assert_eq!(parse_settings("minimal=1\nlang=en\nrobot=0\nvolkeys=1\n"), Settings { minimal: true, lang: crate::i18n::Lang::En, robot: false, volume_keys: true, style: crate::notch::Style::Ears, hud_size: crate::notch::HudSize::Normal, approve: true, place: None, unit: None, notes_cleared: 0, pages: 0x3FF, nav_always: false, nav_labels: true, sun_view: false, activity: false, open_apps: false, share_localsend: true, share_wireferry: true, glass: true, glass_style: crate::notch::GlassStyle::Raised, theme: crate::notch::Theme::System, glass_tint: crate::render::DEFAULT_GLASS_TINT, glass_blur: crate::render::DEFAULT_GLASS_BLUR, monitor: crate::monitor::Choice::Primary, stay_over: Vec::new() });
         assert!(!parse_settings("glass=0\n").glass && parse_settings("minimal=0\n").glass, "glass on unless turned off");
         assert_eq!(parse_settings("theme=light\n").theme, crate::notch::Theme::Light);
         assert_eq!(parse_settings("theme=nonsense\n").theme, crate::notch::Theme::System, "an unknown tone falls back to following Windows");
@@ -748,6 +754,8 @@ mod tests {
             sun_view: true,
             activity: true,
             open_apps: true,
+            share_localsend: false,
+            share_wireferry: false,
             glass: false,
             glass_style: crate::notch::GlassStyle::Liquid,
             theme: crate::notch::Theme::Dark,
@@ -805,6 +813,25 @@ mod tests {
     }
 
     #[test]
+    fn both_ways_to_share_are_on_until_turned_off_one_by_one() {
+        let shared = |s: &Settings| (s.share_localsend, s.share_wireferry);
+        assert_eq!(shared(&Settings::default()), (true, true));
+        assert_eq!(shared(&parse_settings("minimal=1\nlang=en\n")), (true, true), "an old text file never had them");
+        assert_eq!(shared(&parse_settings_json("{}").unwrap()), (true, true));
+        for (share_localsend, share_wireferry) in [(true, true), (true, false), (false, true), (false, false)] {
+            let s = Settings { share_localsend, share_wireferry, ..Settings::default() };
+            let json = json_of(&s);
+            let written = ["share_localsend", "share_wireferry"].map(|key| json.get(key).and_then(J::bool));
+            assert_eq!(written, [Some(share_localsend), Some(share_wireferry)]);
+            assert_eq!(parse_settings_json(&format_settings_json(&s)), Ok(s));
+        }
+        for raw in ["0", "\"false\"", "null", "[false]", "{}"] {
+            let read = parse_settings_json(&format!(r#"{{"share_localsend": {raw}, "share_wireferry": {raw}}}"#)).unwrap();
+            assert_eq!(shared(&read), (true, true), "{raw}");
+        }
+    }
+
+    #[test]
     fn the_monitor_is_written_as_a_word_or_a_list_of_ids() {
         use crate::monitor::Choice;
         let shown = |monitor| json_of(&Settings { monitor, ..Settings::default() }).get("monitor").cloned().unwrap();
@@ -820,7 +847,7 @@ mod tests {
 
     #[test]
     fn the_json_file_names_every_setting_and_leaves_out_unset_ones() {
-        let always = ["version", "minimal", "lang", "robot", "volume_keys", "style", "hud_size", "approve", "pages", "nav_always", "nav_labels", "activity", "open_apps", "sun_view", "glass", "glass_style", "theme", "glass_tint", "glass_blur", "monitor"];
+        let always = ["version", "minimal", "lang", "robot", "volume_keys", "style", "hud_size", "approve", "pages", "nav_always", "nav_labels", "activity", "open_apps", "share_localsend", "share_wireferry", "sun_view", "glass", "glass_style", "theme", "glass_tint", "glass_blur", "monitor"];
         let keys = |s: &Settings| {
             let J::Obj(items) = json_of(s) else { panic!() };
             items.into_iter().map(|(key, _)| key).collect::<Vec<_>>()

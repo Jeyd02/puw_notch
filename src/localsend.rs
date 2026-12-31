@@ -47,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::i18n::{fill, tr};
 use crate::system;
+use crate::wireferry;
 
 pub const WM_LOCALSEND: u32 = WM_APP + 17;
 
@@ -56,6 +57,25 @@ const PROTOCOL_VER: &str = "2.1";
 const CHUNK_SIZE: usize = 64 * 1024;
 const INCOMING_TIMEOUT: Duration = Duration::from_secs(60);
 const DEVICE_TTL: Duration = Duration::from_secs(45);
+const MAX_ADDRESSES: usize = 16;
+
+type Credentials = (Arc<wireferry::Identity>, Arc<wireferry::Trust>);
+type DoneBanner = (String, String, Option<PathBuf>);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Protocol {
+    LocalSend,
+    WireFerry,
+}
+
+impl Protocol {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LocalSend => "LocalSend",
+            Self::WireFerry => "WireFerry",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeviceType {
@@ -104,6 +124,9 @@ pub struct Device {
     pub port: u16,
     pub https: bool,
     pub last_seen: Instant,
+    pub protocol: Protocol,
+    pub version: String,
+    pub addrs: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,10 +135,12 @@ pub struct QueuedItem {
     pub size: u64,
     pub path: Option<PathBuf>,
     pub text: Option<String>,
+    pub is_dir: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Incoming {
+    pub protocol: Protocol,
     pub from_alias: String,
     pub from_type: DeviceType,
     pub file_count: usize,
@@ -131,12 +156,27 @@ pub struct Transfer {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     pub devices: Vec<Device>,
     pub queued: Vec<QueuedItem>,
     pub incoming: Option<Incoming>,
     pub transfer: Option<Transfer>,
+    pub localsend_on: bool,
+    pub wireferry_on: bool,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            devices: Vec::new(),
+            queued: Vec::new(),
+            incoming: None,
+            transfer: None,
+            localsend_on: true,
+            wireferry_on: true,
+        }
+    }
 }
 
 impl Snapshot {
@@ -144,6 +184,8 @@ impl Snapshot {
         (!self.queued.is_empty() as usize)
             | ((self.transfer.is_some() as usize) << 1)
             | ((self.incoming.is_some() as usize) << 2)
+            | ((self.localsend_on as usize) << 3)
+            | ((self.wireferry_on as usize) << 4)
     }
 }
 
@@ -158,8 +200,11 @@ struct PendingSession {
 }
 
 struct Inner {
-    active: bool,
     page_open: bool,
+    share_localsend: bool,
+    share_wireferry: bool,
+    ls_active: bool,
+    wf_active: bool,
     alias: String,
     fingerprint: String,
     port: u16,
@@ -167,18 +212,133 @@ struct Inner {
     queued: Vec<QueuedItem>,
     incoming: Option<Incoming>,
     incoming_tx: Option<Sender<bool>>,
+    asked: u64,
     transfer: Option<Transfer>,
+    transfer_protocol: Option<Protocol>,
+    wf_incoming_id: Option<String>,
+    wf_active_id: Option<String>,
     sessions: HashMap<String, PendingSession>,
     cancel_flag: Arc<AtomicBool>,
     client_cert: Option<Arc<ClientCert>>,
     picked_ready: bool,
-    done_banner: Option<(String, String, Option<PathBuf>)>,
+    done_banner: Option<DoneBanner>,
+}
+
+impl Inner {
+    fn transferring(&self) -> bool {
+        self.transfer.as_ref().is_some_and(|t| !t.done && t.error.is_none())
+    }
+
+    fn busy(&self, protocol: Protocol) -> bool {
+        self.incoming.as_ref().is_some_and(|i| i.protocol == protocol)
+            || (self.transferring() && self.transfer_protocol == Some(protocol))
+    }
+
+    fn wanted(&self, protocol: Protocol) -> bool {
+        let shared = match protocol {
+            Protocol::LocalSend => self.share_localsend,
+            Protocol::WireFerry => self.share_wireferry,
+        };
+        (self.page_open && shared) || self.busy(protocol)
+    }
+
+    fn active(&self, protocol: Protocol) -> bool {
+        match protocol {
+            Protocol::LocalSend => self.ls_active,
+            Protocol::WireFerry => self.wf_active,
+        }
+    }
+
+    fn begin(&mut self, protocol: Protocol, sending: bool) -> Arc<AtomicBool> {
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.transfer = Some(Transfer { sending, progress: 0.0, done: false, error: None });
+        self.transfer_protocol = Some(protocol);
+        self.cancel_flag.clone()
+    }
+
+    fn is_current(&self, cancel: &AtomicBool) -> bool {
+        std::ptr::eq(&*self.cancel_flag, cancel)
+    }
+
+    fn advance(&mut self, progress: f32) {
+        if let Some(t) = &mut self.transfer {
+            t.progress = t.progress.max(progress.clamp(0.0, 1.0));
+        }
+    }
+
+    fn complete(&mut self, sending: bool) {
+        self.transfer = Some(Transfer { sending, progress: 1.0, done: true, error: None });
+    }
+
+    fn fail(&mut self, sending: bool, error: String) {
+        self.transfer = Some(Transfer { sending, progress: 0.0, done: false, error: Some(error) });
+    }
+
+    fn clear_transfer(&mut self) {
+        self.transfer = None;
+        self.transfer_protocol = None;
+    }
+
+    fn drop_incoming(&mut self) {
+        self.incoming = None;
+        self.incoming_tx = None;
+        self.wf_incoming_id = None;
+    }
+
+    fn ask(&mut self, incoming: Incoming, answer: Sender<bool>) -> u64 {
+        self.incoming = Some(incoming);
+        self.incoming_tx = Some(answer);
+        self.asked += 1;
+        self.asked
+    }
+
+    fn reset_protocol(&mut self, protocol: Protocol, active: bool) {
+        match protocol {
+            Protocol::LocalSend => self.ls_active = active,
+            Protocol::WireFerry => self.wf_active = active,
+        }
+        self.devices.retain(|d| d.protocol != protocol);
+    }
+
+    fn enqueue(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_file() && !meta.is_dir() {
+                continue;
+            }
+            let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).into_owned();
+            self.queued.push(QueuedItem {
+                name,
+                size: if meta.is_dir() { 0 } else { meta.len() },
+                path: Some(path),
+                text: None,
+                is_dir: meta.is_dir(),
+            });
+        }
+        if !self.transferring() {
+            self.clear_transfer();
+        }
+    }
+
+    fn sort_devices(&mut self) {
+        self.devices.sort_by_cached_key(|d| (d.alias.to_ascii_lowercase(), d.protocol, d.id.clone()));
+    }
 }
 
 pub struct LocalSend {
     hwnd: isize,
     inner: Arc<Mutex<Inner>>,
-    stop_flag: Option<Arc<AtomicBool>>,
+    ls_stop: Option<Arc<AtomicBool>>,
+    wf_stop: Option<Arc<AtomicBool>>,
+    wf_server: Arc<Mutex<Option<wireferry::Server>>>,
+    wf_cred: Arc<Mutex<Option<Credentials>>>,
+}
+
+impl Drop for LocalSend {
+    fn drop(&mut self) {
+        self.stop_localsend();
+        self.stop_wireferry();
+    }
 }
 
 impl LocalSend {
@@ -193,8 +353,11 @@ impl LocalSend {
         Self {
             hwnd: hwnd.0 as isize,
             inner: Arc::new(Mutex::new(Inner {
-                active: false,
                 page_open: false,
+                share_localsend: true,
+                share_wireferry: true,
+                ls_active: false,
+                wf_active: false,
                 alias,
                 fingerprint,
                 port: DEFAULT_PORT,
@@ -202,101 +365,141 @@ impl LocalSend {
                 queued: Vec::new(),
                 incoming: None,
                 incoming_tx: None,
+                asked: 0,
                 transfer: None,
+                transfer_protocol: None,
+                wf_incoming_id: None,
+                wf_active_id: None,
                 sessions: HashMap::new(),
                 cancel_flag: Arc::new(AtomicBool::new(false)),
                 client_cert: None,
                 picked_ready: false,
                 done_banner: None,
             })),
-            stop_flag: None,
+            ls_stop: None,
+            wf_stop: None,
+            wf_server: Arc::default(),
+            wf_cred: Arc::default(),
         }
     }
 
     pub fn set_page_open(&mut self, open: bool) {
-        let should_start;
-        let should_stop;
+        self.inner.lock().unwrap().page_open = open;
+        self.sync_workers();
+    }
+
+    pub fn set_protocols(&mut self, localsend: bool, wireferry: bool) {
         {
             let mut g = self.inner.lock().unwrap();
-            g.page_open = open;
-            if open {
-                should_start = !g.active;
-                should_stop = false;
-            } else {
-                let busy = g.transfer.as_ref().is_some_and(|t| !t.done && t.error.is_none())
-                    || g.incoming.is_some();
-                should_start = false;
-                should_stop = g.active && !busy;
-            }
+            g.share_localsend = localsend;
+            g.share_wireferry = wireferry;
         }
-        if should_start {
-            self.start_worker();
-        } else if should_stop {
-            self.stop_worker();
+        self.sync_workers();
+    }
+
+    pub fn recheck_idle(&mut self) {
+        self.sync_workers();
+    }
+
+    fn sync_workers(&mut self) {
+        let (localsend, wireferry) = {
+            let g = self.inner.lock().unwrap();
+            (g.wanted(Protocol::LocalSend), g.wanted(Protocol::WireFerry))
+        };
+        match (localsend, self.ls_stop.is_some()) {
+            (true, false) => self.start_localsend(),
+            (false, true) => self.stop_localsend(),
+            _ => {}
+        }
+        match (wireferry, self.wf_stop.is_some()) {
+            (true, false) => self.start_wireferry(),
+            (false, true) => self.stop_wireferry(),
+            _ => {}
         }
     }
 
-    fn start_worker(&mut self) {
-        if self.stop_flag.is_some() {
-            return;
-        }
+    fn start_localsend(&mut self) {
         let stop = Arc::new(AtomicBool::new(false));
-        self.stop_flag = Some(stop.clone());
+        self.ls_stop = Some(stop.clone());
         let inner = self.inner.clone();
         let hwnd = self.hwnd;
-        {
-            let mut g = inner.lock().unwrap();
-            g.active = true;
-            g.devices.clear();
-        }
+        inner.lock().unwrap().reset_protocol(Protocol::LocalSend, true);
         system::spawn("localsend", move || run_worker(hwnd, inner, stop));
         notify_ui(hwnd);
     }
 
-    fn stop_worker(&mut self) {
-        if let Some(stop) = self.stop_flag.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
+    fn stop_localsend(&mut self) {
+        let Some(stop) = self.ls_stop.take() else { return };
+        stop.store(true, Ordering::Relaxed);
         let mut g = self.inner.lock().unwrap();
-        g.active = false;
-        g.devices.clear();
-        g.incoming = None;
-        g.incoming_tx = None;
+        g.reset_protocol(Protocol::LocalSend, false);
+        if g.incoming.as_ref().is_some_and(|i| i.protocol == Protocol::LocalSend) {
+            g.drop_incoming();
+        }
         g.sessions.clear();
         g.client_cert = None;
     }
 
-    pub fn refresh(&mut self) {
-        let (active, alias, fp, port) = {
-            let g = self.inner.lock().unwrap();
-            (g.active, g.alias.clone(), g.fingerprint.clone(), g.port)
+    fn start_wireferry(&mut self) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.wf_stop = Some(stop.clone());
+        let alias = {
+            let mut g = self.inner.lock().unwrap();
+            g.reset_protocol(Protocol::WireFerry, true);
+            g.alias.clone()
         };
-        if active {
+        let bridge = Arc::new(WireFerryBridge { inner: self.inner.clone(), hwnd: self.hwnd });
+        let (cred, slot) = (self.wf_cred.clone(), self.wf_server.clone());
+        system::spawn("wireferry-start", move || {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let started = credentials(&cred)
+                .and_then(|(identity, trust)| wireferry::Server::start(identity, trust, alias, downloads_dir(), bridge));
+            match started {
+                Ok(server) => {
+                    let mut running = slot.lock().unwrap();
+                    let unwanted = if stop.load(Ordering::Relaxed) { Some(server) } else { running.replace(server) };
+                    drop(running);
+                    drop(unwanted);
+                }
+                Err(e) => system::log(&format!("wireferry: could not start: {e}")),
+            }
+        });
+        notify_ui(self.hwnd);
+    }
+
+    fn stop_wireferry(&mut self) {
+        let Some(stop) = self.wf_stop.take() else { return };
+        stop.store(true, Ordering::Relaxed);
+        let server = self.wf_server.lock().unwrap().take();
+        if let Some(server) = server {
+            system::spawn("wireferry-stop", move || drop(server));
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.reset_protocol(Protocol::WireFerry, false);
+        if g.incoming.as_ref().is_some_and(|i| i.protocol == Protocol::WireFerry) {
+            g.drop_incoming();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        if self.ls_stop.is_some() {
+            let (alias, fp, port) = {
+                let g = self.inner.lock().unwrap();
+                (g.alias.clone(), g.fingerprint.clone(), g.port)
+            };
             system::spawn("localsend-ping", move || {
                 send_multicast_announce(&alias, &fp, port, true);
             });
         }
+        if let Some(server) = self.wf_server.lock().unwrap().as_ref() {
+            server.refresh();
+        }
     }
 
     pub fn queue_files(&mut self, paths: Vec<PathBuf>) {
-        let mut g = self.inner.lock().unwrap();
-        for p in paths {
-            if let Ok(meta) = fs::metadata(&p) {
-                if meta.is_file() {
-                    let name = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "file".into());
-                    g.queued.push(QueuedItem {
-                        name,
-                        size: meta.len(),
-                        path: Some(p),
-                        text: None,
-                    });
-                }
-            }
-        }
-        g.transfer = None;
+        self.inner.lock().unwrap().enqueue(paths);
         notify_ui(self.hwnd);
     }
 
@@ -313,15 +516,20 @@ impl LocalSend {
             size: bytes,
             path: None,
             text: Some(trimmed),
+            is_dir: false,
         });
-        g.transfer = None;
+        if !g.transferring() {
+            g.clear_transfer();
+        }
         notify_ui(self.hwnd);
     }
 
     pub fn clear_queue(&mut self) {
         let mut g = self.inner.lock().unwrap();
         g.queued.clear();
-        g.transfer = None;
+        if !g.transferring() {
+            g.clear_transfer();
+        }
         notify_ui(self.hwnd);
     }
 
@@ -332,23 +540,7 @@ impl LocalSend {
             let paths = open_file_dialog();
             if !paths.is_empty() {
                 let mut g = inner.lock().unwrap();
-                for p in paths {
-                    if let Ok(meta) = fs::metadata(&p) {
-                        if meta.is_file() {
-                            let name = p
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "file".into());
-                            g.queued.push(QueuedItem {
-                                name,
-                                size: meta.len(),
-                                path: Some(p),
-                                text: None,
-                            });
-                        }
-                    }
-                }
-                g.transfer = None;
+                g.enqueue(paths);
                 g.picked_ready = true;
                 notify_ui(hwnd);
             }
@@ -363,101 +555,81 @@ impl LocalSend {
     }
 
     pub fn respond_incoming(&mut self, accept: bool) {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(tx) = g.incoming_tx.take() {
-            let _ = tx.send(accept);
+        {
+            let mut g = self.inner.lock().unwrap();
+            let Some(answer) = g.incoming_tx.take() else { return };
+            let wf_id = g.wf_incoming_id.take();
+            if wf_id.is_some() || !accept {
+                g.incoming = None;
+            }
+            if accept && wf_id.is_some() {
+                g.wf_active_id = wf_id;
+                g.begin(Protocol::WireFerry, false);
+            }
+            let _ = answer.send(accept);
         }
         if !accept {
-            g.incoming = None;
-            if !g.page_open {
-                drop(g);
-                self.stop_worker();
-                return;
-            }
+            self.sync_workers();
         }
         notify_ui(self.hwnd);
     }
 
-    pub fn send_to(&mut self, device_idx: usize) {
+    pub fn send_to(&mut self, protocol: Protocol, id: &str) {
         let (device, items, alias, fp, port, cancel, cert) = {
             let mut g = self.inner.lock().unwrap();
-            let Some(dev) = g.devices.get(device_idx).cloned() else { return };
-            if g.queued.is_empty() {
+            let Some(dev) = g.devices.iter().find(|d| d.protocol == protocol && d.id == id).cloned() else { return };
+            if g.queued.is_empty() || g.transferring() {
                 return;
             }
-            if g.transfer.as_ref().is_some_and(|t| !t.done && t.error.is_none()) {
-                return;
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            g.cancel_flag = cancel.clone();
-            g.transfer = Some(Transfer {
-                sending: true,
-                progress: 0.0,
-                done: false,
-                error: None,
-            });
+            let cancel = g.begin(protocol, true);
             (dev, g.queued.clone(), g.alias.clone(), g.fingerprint.clone(), g.port, cancel, g.client_cert.clone())
         };
         let inner = self.inner.clone();
         let hwnd = self.hwnd;
         notify_ui(hwnd);
-        system::spawn("localsend-send", move || {
-            let res = perform_send(&device, &items, &alias, &fp, port, cert.as_deref(), &cancel, &inner, hwnd);
-            let mut g = inner.lock().unwrap();
-            match res {
-                Ok(()) => {
-                    g.transfer = Some(Transfer {
-                        sending: true,
-                        progress: 1.0,
-                        done: true,
-                        error: None,
+        match protocol {
+            Protocol::LocalSend => {
+                system::spawn("localsend-send", move || {
+                    let sent = expand_folders(&items, &cancel).map_err(|e| wireferry_error(&e)).and_then(|files| {
+                        perform_send(&device, &files, &alias, &fp, port, cert.as_deref(), &cancel, |p| {
+                            show_send_progress(&inner, &cancel, p, hwnd);
+                        })
                     });
-                    g.queued.clear();
-                    g.done_banner = Some((
-                        "LocalSend".into(),
-                        fill(tr("Đã gửi xong sang {0}", "Sent to {0}"), &[&device.alias]),
-                        None,
-                    ));
-                }
-                Err(msg) => {
-                    g.transfer = Some(Transfer {
-                        sending: true,
-                        progress: 0.0,
-                        done: false,
-                        error: Some(msg),
-                    });
-                }
+                    finish_send(&inner, &cancel, &device, items.len(), sent, hwnd);
+                });
             }
-            notify_ui(hwnd);
-        });
+            Protocol::WireFerry => {
+                let (cred, slot) = (self.wf_cred.clone(), self.wf_server.clone());
+                system::spawn("wireferry-send", move || {
+                    let port = slot.lock().unwrap().as_ref().map_or(0, wireferry::Server::port);
+                    let sent = send_over_wireferry(&device, &items, &alias, port, &cred, &cancel, |p| {
+                        show_send_progress(&inner, &cancel, p, hwnd);
+                    });
+                    finish_send(&inner, &cancel, &device, items.len(), sent.map_err(|e| wireferry_error(&e)), hwnd);
+                });
+            }
+        }
     }
 
     pub fn cancel_transfer(&mut self) {
-        let should_stop;
-        {
+        let wf_id = {
             let mut g = self.inner.lock().unwrap();
             g.cancel_flag.store(true, Ordering::Relaxed);
-            g.transfer = None;
-            should_stop = !g.page_open && g.incoming.is_none();
+            if g.transfer_protocol == Some(Protocol::LocalSend) {
+                g.sessions.values_mut().for_each(|session| session.cancelled = true);
+            }
+            g.clear_transfer();
+            g.wf_active_id.take()
+        };
+        if let (Some(id), Some(server)) = (wf_id, self.wf_server.lock().unwrap().as_ref()) {
+            server.cancel(&id);
         }
-        if should_stop {
-            self.stop_worker();
-        }
+        self.sync_workers();
         notify_ui(self.hwnd);
     }
 
-    pub fn take_done_banner(&mut self) -> Option<(String, String, Option<PathBuf>)> {
-        let mut g = self.inner.lock().unwrap();
-        let b = g.done_banner.take();
-        let should_stop = !g.page_open
-            && g.active
-            && g.transfer.as_ref().is_none_or(|t| t.done || t.error.is_some())
-            && g.incoming.is_none();
-        drop(g);
-        if should_stop {
-            self.stop_worker();
-        }
-        b
+    pub fn take_done_banner(&mut self) -> Option<DoneBanner> {
+        self.inner.lock().unwrap().done_banner.take()
     }
 
     pub fn bubble_progress(&self) -> Option<f32> {
@@ -475,18 +647,221 @@ impl LocalSend {
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
         g.devices.retain(|d| now.duration_since(d.last_seen) < DEVICE_TTL);
+        g.sort_devices();
         Snapshot {
             devices: g.devices.clone(),
             queued: g.queued.clone(),
             incoming: g.incoming.clone(),
             transfer: g.transfer.clone(),
+            localsend_on: g.share_localsend,
+            wireferry_on: g.share_wireferry,
         }
     }
 
     #[cfg(test)]
     fn is_active(&self) -> bool {
-        self.inner.lock().unwrap().active
+        let g = self.inner.lock().unwrap();
+        self.ls_stop.is_some() || self.wf_stop.is_some() || g.ls_active || g.wf_active
     }
+}
+
+struct WireFerryBridge {
+    inner: Arc<Mutex<Inner>>,
+    hwnd: isize,
+}
+
+impl wireferry::IncomingHandler for WireFerryBridge {
+    fn discovered(&self, peer: wireferry::PeerInfo) {
+        let Some(first) = peer.addrs.first().copied() else { return };
+        let ip = first.ip().to_string();
+        let device = Device {
+            id: peer.uuid,
+            alias: if peer.name.is_empty() { ip.clone() } else { peer.name },
+            model: os_label(&peer.os).to_string(),
+            device_type: os_device_type(&peer.os),
+            ip,
+            port: first.port(),
+            https: false,
+            last_seen: Instant::now(),
+            protocol: Protocol::WireFerry,
+            version: peer.version,
+            addrs: peer.addrs,
+        };
+        upsert_device(&self.inner, device, self.hwnd);
+    }
+
+    fn ask(&self, id: &str, request: wireferry::Incoming, decision: Sender<bool>) {
+        let mut g = self.inner.lock().unwrap();
+        if !g.wf_active || g.incoming.is_some() || g.transferring() {
+            let _ = decision.send(false);
+            return;
+        }
+        let incoming = Incoming {
+            protocol: Protocol::WireFerry,
+            from_alias: request.from_alias,
+            from_type: os_device_type(&request.os),
+            file_count: request.file_count,
+            total_bytes: request.total_bytes,
+            text_preview: request.text_preview,
+        };
+        g.ask(incoming, decision);
+        g.wf_incoming_id = Some(id.to_string());
+        notify_ui(self.hwnd);
+    }
+
+    fn progress(&self, id: &str, progress: f32) {
+        let mut g = self.inner.lock().unwrap();
+        if g.wf_active_id.as_deref() == Some(id) {
+            g.advance(progress);
+            notify_ui(self.hwnd);
+        }
+    }
+
+    fn finished(&self, id: &str, outcome: Result<wireferry::Received, String>) {
+        let accepted = self.inner.lock().unwrap().wf_active_id.as_deref() == Some(id);
+        if let (true, Ok(wireferry::Received { text: Some(text), .. })) = (accepted, &outcome) {
+            set_clipboard_text(text);
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.wf_incoming_id.as_deref() == Some(id) {
+            g.drop_incoming();
+        } else if g.wf_active_id.as_deref() == Some(id) {
+            g.wf_active_id = None;
+            match outcome {
+                Ok(received) => {
+                    let peer = received.peer_name;
+                    let body = if received.text.is_some() {
+                        fill(tr("Đã chép chữ từ {0}", "Copied text from {0}"), &[&peer])
+                    } else {
+                        fill(tr("Đã nhận {0} tệp vào Downloads ({1})", "Received {0} files to Downloads ({1})"), &[&received.file_count, &peer])
+                    };
+                    g.complete(false);
+                    g.done_banner = Some((Protocol::WireFerry.name().into(), body, received.saved_dir));
+                }
+                Err(reason) if g.transfer.is_some() => g.fail(false, wireferry_error(&reason)),
+                Err(_) => {}
+            }
+        } else {
+            return;
+        }
+        notify_ui(self.hwnd);
+    }
+}
+
+fn os_device_type(os: &str) -> DeviceType {
+    match os.to_ascii_lowercase().as_str() {
+        "android" | "ios" => DeviceType::Mobile,
+        _ => DeviceType::Desktop,
+    }
+}
+
+fn os_label(os: &str) -> &str {
+    match os.to_ascii_lowercase().as_str() {
+        "windows" => "Windows",
+        "macos" | "darwin" => "macOS",
+        "linux" => "Linux",
+        "android" => "Android",
+        "ios" => "iOS",
+        _ => os,
+    }
+}
+
+fn wireferry_error(raw: &str) -> String {
+    let text = raw.trim().to_ascii_lowercase();
+    let code = text.rsplit_once("(os error ").and_then(|(_, rest)| rest.trim_end_matches(')').parse::<u32>().ok());
+    match text.as_str() {
+        "declined" => tr("Thiết bị từ chối", "Declined"),
+        "no response" => tr("Không phản hồi", "No response"),
+        "cancelled" | "cancelled by the receiver" => tr("Đã hủy", "Cancelled"),
+        "stopped" | "the sender stopped the transfer" | "the receiver stopped the transfer" => tr("Đã dừng truyền", "Transfer stopped"),
+        "timed out" => tr("Hết thời gian chờ", "Timed out"),
+        "wireferry couldn't confirm this pc" => tr("Danh tính thiết bị đã đổi", "Device identity changed"),
+        "transfer incomplete" => tr("Truyền chưa trọn vẹn", "Transfer incomplete"),
+        "nothing to send" => tr("Không có gì để gửi", "Nothing to send"),
+        "invalid message" => tr("Chữ quá dài", "Text is too long"),
+        "the device has no address" | "connection timed out" => tr("Không kết nối được", "Connection failed"),
+        "failed to fill whole buffer" | "failed to write whole buffer" | "unexpected end of file" => tr("Mất kết nối", "Connection lost"),
+        other if other.starts_with("lanshare version mismatch") => tr("Phiên bản không hỗ trợ", "Unsupported version"),
+        _ => match code {
+            Some(10049..=10051 | 10060 | 10061 | 10064 | 10065) => tr("Không kết nối được", "Connection failed"),
+            Some(10052..=10054 | 10057 | 10058) => tr("Mất kết nối", "Connection lost"),
+            _ => raw,
+        },
+    }
+    .to_string()
+}
+
+fn credentials(cache: &Mutex<Option<Credentials>>) -> std::io::Result<Credentials> {
+    let mut cached = cache.lock().unwrap();
+    if let Some(known) = cached.as_ref() {
+        return Ok(known.clone());
+    }
+    let (identity, trust) = wireferry::load_or_create()?;
+    Ok(cached.insert((Arc::new(identity), Arc::new(trust))).clone())
+}
+
+fn expand_folders(items: &[QueuedItem], cancel: &AtomicBool) -> Result<Vec<QueuedItem>, String> {
+    let mut out = Vec::new();
+    for item in items {
+        match &item.path {
+            Some(dir) if item.is_dir => out.extend(wireferry::files_in(dir, cancel)?.into_iter().map(|(path, name, size)| QueuedItem {
+                name,
+                size,
+                path: Some(path),
+                text: None,
+                is_dir: false,
+            })),
+            _ => out.push(item.clone()),
+        }
+    }
+    if out.is_empty() { Err("nothing to send".into()) } else { Ok(out) }
+}
+
+fn send_over_wireferry(
+    device: &Device,
+    items: &[QueuedItem],
+    alias: &str,
+    port: u16,
+    cred: &Mutex<Option<Credentials>>,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(f32),
+) -> Result<(), String> {
+    let (identity, trust) = credentials(cred).map_err(|e| e.to_string())?;
+    for text in items.iter().filter_map(|item| item.text.as_deref()) {
+        wireferry::send_text(&device.addrs, &device.id, &identity, &trust, alias, port, text, cancel)?;
+    }
+    let paths: Vec<PathBuf> = items.iter().filter_map(|item| item.path.clone()).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    wireferry::send_paths(&device.addrs, &device.id, &identity, &trust, alias, port, &paths, cancel, on_progress)
+}
+
+fn show_send_progress(inner: &Mutex<Inner>, cancel: &AtomicBool, progress: f32, hwnd: isize) {
+    let mut g = inner.lock().unwrap();
+    if g.is_current(cancel) {
+        g.advance(progress);
+        notify_ui(hwnd);
+    }
+}
+
+fn finish_send(inner: &Mutex<Inner>, cancel: &AtomicBool, device: &Device, count: usize, sent: Result<(), String>, hwnd: isize) {
+    let mut g = inner.lock().unwrap();
+    let current = g.is_current(cancel);
+    match sent {
+        Ok(()) => {
+            if current {
+                let count = count.min(g.queued.len());
+                g.queued.drain(..count);
+                g.complete(true);
+            }
+            let body = fill(tr("Đã gửi xong sang {0}", "Sent to {0}"), &[&device.alias]);
+            g.done_banner = Some((device.protocol.name().into(), body, None));
+        }
+        Err(reason) if current && g.transfer.is_some() => g.fail(true, reason),
+        Err(_) => {}
+    }
+    notify_ui(hwnd);
 }
 
 fn notify_ui(hwnd: isize) {
@@ -555,9 +930,7 @@ fn run_worker(hwnd: isize, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
     let listener = TcpListener::bind(("0.0.0.0", DEFAULT_PORT))
         .or_else(|_| TcpListener::bind(("0.0.0.0", 0)));
     let Ok(listener) = listener else {
-        let mut g = inner.lock().unwrap();
-        g.active = false;
-        notify_ui(hwnd);
+        system::log("localsend: could not listen");
         return;
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
@@ -622,14 +995,34 @@ fn run_worker(hwnd: isize, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
     }
 }
 
-fn upsert_device(inner: &Arc<Mutex<Inner>>, dev: Device, hwnd: isize) {
+fn upsert_device(inner: &Mutex<Inner>, mut dev: Device, hwnd: isize) {
     let mut g = inner.lock().unwrap();
-    if let Some(existing) = g.devices.iter_mut().find(|d| d.id == dev.id || d.ip == dev.ip) {
-        *existing = dev;
-    } else {
-        g.devices.push(dev);
+    if !g.active(dev.protocol) {
+        return;
     }
+    let same = |d: &Device| d.protocol == dev.protocol && (d.id == dev.id || (dev.protocol == Protocol::LocalSend && d.ip == dev.ip));
+    let known = g.devices.iter().position(same).map(|at| g.devices[at].clone());
+    g.devices.retain(|d| !same(d));
+    if let Some(known) = known.filter(|_| dev.protocol == Protocol::WireFerry) {
+        if dev.version.is_empty() || dev.addrs.len() < known.addrs.len() {
+            dev.addrs = merge_addrs(&known.addrs, &dev.addrs);
+        }
+        if dev.version.is_empty() {
+            dev.version = known.version;
+        }
+        if let Some(first) = dev.addrs.first() {
+            (dev.ip, dev.port) = (first.ip().to_string(), first.port());
+        }
+    }
+    g.devices.push(dev);
+    g.sort_devices();
     notify_ui(hwnd);
+}
+
+fn merge_addrs(known: &[SocketAddr], heard: &[SocketAddr]) -> Vec<SocketAddr> {
+    let fresh: Vec<SocketAddr> = heard.iter().filter(|addr| !known.contains(addr)).copied().collect();
+    let kept = known.iter().filter(|addr| !fresh.iter().any(|new| new.ip() == addr.ip()));
+    fresh.iter().chain(kept).take(MAX_ADDRESSES).copied().collect()
 }
 
 fn parse_peer_json(text: &str, ip: &str, self_fp: &str) -> Option<(Device, bool)> {
@@ -654,6 +1047,9 @@ fn parse_peer_json(text: &str, ip: &str, self_fp: &str) -> Option<(Device, bool)
             port,
             https,
             last_seen: Instant::now(),
+            protocol: Protocol::LocalSend,
+            version: json_str(&obj, "version").unwrap_or_default(),
+            addrs: Vec::new(),
         },
         announce,
     ))
@@ -769,28 +1165,34 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
 
         let session_id = format!("s-{}", Instant::now().elapsed().as_nanos() ^ (total_bytes as u128));
         let (tx, rx) = mpsc::channel::<bool>();
-        {
+        let asked = {
             let mut g = inner.lock().unwrap();
-            if g.incoming.is_some() {
+            if !g.ls_active || g.incoming.is_some() || g.busy(Protocol::WireFerry) {
+                drop(g);
                 send_http_status(&mut writer, 409, "Busy");
                 return;
             }
-            g.incoming = Some(Incoming {
+            let incoming = Incoming {
+                protocol: Protocol::LocalSend,
                 from_alias: from_alias.clone(),
                 from_type,
                 file_count: parsed_files.len(),
                 total_bytes,
                 text_preview: text_only.clone(),
-            });
-            g.incoming_tx = Some(tx);
-        }
+            };
+            g.ask(incoming, tx)
+        };
         notify_ui(hwnd);
 
         let accepted = rx.recv_timeout(INCOMING_TIMEOUT).unwrap_or(false);
         {
             let mut g = inner.lock().unwrap();
-            g.incoming = None;
-            g.incoming_tx = None;
+            if g.asked == asked {
+                g.drop_incoming();
+            }
+            if accepted {
+                g.begin(Protocol::LocalSend, false);
+            }
         }
         if !accepted {
             notify_ui(hwnd);
@@ -803,12 +1205,7 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
             set_clipboard_text(&txt);
             {
                 let mut g = inner.lock().unwrap();
-                g.transfer = Some(Transfer {
-                    sending: false,
-                    progress: 1.0,
-                    done: true,
-                    error: None,
-                });
+                g.complete(false);
                 g.done_banner = Some((
                     "LocalSend".into(),
                     fill(tr("Đã chép chữ từ {0}", "Copied text from {0}"), &[&from_alias]),
@@ -830,7 +1227,6 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
 
         {
             let mut g = inner.lock().unwrap();
-            g.cancel_flag = Arc::new(AtomicBool::new(false));
             g.sessions.insert(
                 session_id.clone(),
                 PendingSession {
@@ -843,12 +1239,6 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
                     cancelled: false,
                 },
             );
-            g.transfer = Some(Transfer {
-                sending: false,
-                progress: 0.0,
-                done: false,
-                error: None,
-            });
         }
         notify_ui(hwnd);
 
@@ -904,8 +1294,8 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
                 } else {
                     0.5
                 };
-                if let Some(ref mut t) = g.transfer {
-                    t.progress = prog;
+                if g.is_current(&cancel_flag) {
+                    g.advance(prog);
                 }
             }
             notify_ui(hwnd);
@@ -914,6 +1304,13 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
         drop(file);
         if !ok {
             let _ = fs::remove_file(&dest);
+            {
+                let mut g = inner.lock().unwrap();
+                if g.is_current(&cancel_flag) && g.transferring() {
+                    g.fail(false, tr("Mất kết nối", "Connection lost").into());
+                }
+            }
+            notify_ui(hwnd);
             send_http_status(&mut writer, 499, "Cancelled");
             return;
         }
@@ -927,12 +1324,7 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
                     let peer = sess.peer_alias.clone();
                     let count = sess.files.len();
                     g.sessions.remove(&sid);
-                    g.transfer = Some(Transfer {
-                        sending: false,
-                        progress: 1.0,
-                        done: true,
-                        error: None,
-                    });
+                    g.complete(false);
                     g.done_banner = Some((
                         "LocalSend".into(),
                         fill(tr("Đã nhận {0} tệp vào Downloads ({1})", "Received {0} files to Downloads ({1})"), &[&count, &peer]),
@@ -952,8 +1344,10 @@ fn handle_http(stream: TcpStream, peer_ip: &str, hwnd: isize, inner: &Arc<Mutex<
         if let Some(sess) = g.sessions.get_mut(&sid) {
             sess.cancelled = true;
         }
-        g.cancel_flag.store(true, Ordering::Relaxed);
-        g.transfer = None;
+        if g.transfer_protocol == Some(Protocol::LocalSend) {
+            g.cancel_flag.store(true, Ordering::Relaxed);
+            g.clear_transfer();
+        }
         notify_ui(hwnd);
         send_http_status(&mut writer, 200, "OK");
         return;
@@ -1068,8 +1462,7 @@ fn perform_send(
     port: u16,
     cert: Option<&ClientCert>,
     cancel: &AtomicBool,
-    inner: &Arc<Mutex<Inner>>,
-    hwnd: isize,
+    on_progress: impl Fn(f32),
 ) -> Result<(), String> {
     let mut file_entries = Vec::new();
     let mut total_bytes: u64 = 0;
@@ -1164,16 +1557,7 @@ fn perform_send(
                 cancel,
                 |delta| {
                     sent_bytes += delta as u64;
-                    let prog = if total_bytes > 0 {
-                        (sent_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    let mut g = inner.lock().unwrap();
-                    if let Some(ref mut t) = g.transfer {
-                        t.progress = prog;
-                    }
-                    notify_ui(hwnd);
+                    on_progress(if total_bytes > 0 { sent_bytes as f32 / total_bytes as f32 } else { 1.0 });
                 },
             )?;
         }
@@ -1839,9 +2223,311 @@ mod tests {
     fn starts_strictly_idle_when_created() {
         let ls = LocalSend::new(HWND::default());
         let snap = ls.snapshot();
-        assert!(!ls.is_active(), "LocalSend must not run when page is closed");
+        assert!(!ls.is_active(), "neither protocol may run when page is closed");
+        assert!(snap.localsend_on && snap.wireferry_on);
         assert!(snap.devices.is_empty());
         assert!(ls.bubble_progress().is_none());
+    }
+
+    const PHONE: &str = "192.168.1.20:41818";
+
+    fn both_running() -> LocalSend {
+        let ls = LocalSend::new(HWND::default());
+        {
+            let mut g = ls.inner.lock().unwrap();
+            (g.ls_active, g.wf_active) = (true, true);
+        }
+        ls
+    }
+
+    fn bridge(ls: &LocalSend) -> WireFerryBridge {
+        WireFerryBridge { inner: ls.inner.clone(), hwnd: 0 }
+    }
+
+    fn peer(uuid: &str, name: &str, version: &str, addrs: &[&str]) -> wireferry::PeerInfo {
+        wireferry::PeerInfo {
+            uuid: uuid.into(),
+            name: name.into(),
+            os: "android".into(),
+            version: version.into(),
+            addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+        }
+    }
+
+    fn localsend_device(id: &str, alias: &str, ip: &str) -> Device {
+        let json = format!(r#"{{"alias":"{alias}","fingerprint":"{id}","port":53317,"version":"2.1"}}"#);
+        parse_peer_json(&json, ip, "me").unwrap().0
+    }
+
+    fn rows(ls: &LocalSend) -> Vec<(String, Protocol)> {
+        ls.snapshot().devices.into_iter().map(|d| (d.alias, d.protocol)).collect()
+    }
+
+    fn offer() -> wireferry::Incoming {
+        wireferry::Incoming { from_alias: "Phone".into(), os: "ios".into(), file_count: 2, total_bytes: 9, text_preview: None }
+    }
+
+    fn received() -> wireferry::Received {
+        wireferry::Received { peer_name: "Phone".into(), file_count: 2, text: None, saved_dir: Some("in".into()) }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("puw-share-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("album/deep")).unwrap();
+            fs::write(dir.join("a.txt"), b"abc").unwrap();
+            fs::write(dir.join("album/deep/b.txt"), b"four").unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn one_machine_shows_a_row_for_each_protocol_in_a_stable_order() {
+        let ls = both_running();
+        let wf = bridge(&ls);
+        wireferry::IncomingHandler::discovered(&wf, peer("wf-1", "phone", "0.2.1", &[PHONE]));
+        upsert_device(&ls.inner, localsend_device("ls-2", "Zed", "192.168.1.9"), 0);
+        upsert_device(&ls.inner, localsend_device("ls-1", "Phone", "192.168.1.20"), 0);
+        let expected = [("Phone".to_string(), Protocol::LocalSend), ("phone".to_string(), Protocol::WireFerry), ("Zed".to_string(), Protocol::LocalSend)];
+        assert_eq!(rows(&ls), expected);
+        wireferry::IncomingHandler::discovered(&wf, peer("wf-1", "phone", "0.2.1", &[PHONE]));
+        upsert_device(&ls.inner, localsend_device("ls-new", "Phone", "192.168.1.20"), 0);
+        assert_eq!(rows(&ls), expected, "hearing a device again moves and repeats nothing");
+        let phone = ls.snapshot().devices.remove(1);
+        assert_eq!((phone.model.as_str(), phone.device_type, phone.ip.as_str(), phone.port), ("Android", DeviceType::Mobile, "192.168.1.20", 41818));
+    }
+
+    #[test]
+    fn a_direct_connection_never_loses_the_addresses_heard_over_udp() {
+        let ls = both_running();
+        let wf = bridge(&ls);
+        let shown = || {
+            let d = ls.snapshot().devices.remove(0);
+            (d.version, d.ip, d.addrs.iter().map(SocketAddr::to_string).collect::<Vec<_>>())
+        };
+        let hear = |version: &str, addrs: &[&str]| wireferry::IncomingHandler::discovered(&wf, peer("wf-1", "Phone", version, addrs));
+        hear("0.2.1", &[PHONE, "10.0.0.2:41818"]);
+        hear("", &["10.0.0.2:41818"]);
+        assert_eq!(shown(), ("0.2.1".into(), "192.168.1.20".into(), vec![PHONE.into(), "10.0.0.2:41818".into()]));
+        hear("", &["10.0.0.9:41818"]);
+        assert_eq!(shown(), ("0.2.1".into(), "10.0.0.9".into(), vec!["10.0.0.9:41818".into(), PHONE.into(), "10.0.0.2:41818".into()]));
+        hear("0.2.1", &["10.0.0.2:5000"]);
+        assert_eq!(shown().2, ["10.0.0.2:5000", "10.0.0.9:41818", PHONE], "a new port replaces the old one");
+    }
+
+    #[test]
+    fn protocols_turned_off_stay_off_when_the_page_opens() {
+        let mut ls = LocalSend::new(HWND::default());
+        ls.set_protocols(false, false);
+        ls.set_page_open(true);
+        assert!(!ls.is_active());
+        ls.recheck_idle();
+        assert!(!ls.is_active());
+        let snap = ls.snapshot();
+        assert!(!snap.localsend_on && !snap.wireferry_on);
+        let mut g = ls.inner.lock().unwrap();
+        let wanted = |g: &Inner| (g.wanted(Protocol::LocalSend), g.wanted(Protocol::WireFerry));
+        g.share_wireferry = true;
+        assert_eq!(wanted(&g), (false, true));
+        (g.share_localsend, g.share_wireferry) = (true, false);
+        assert_eq!(wanted(&g), (true, false));
+    }
+
+    #[test]
+    fn a_closed_page_keeps_only_the_protocol_that_is_still_transferring() {
+        let ls = LocalSend::new(HWND::default());
+        let mut g = ls.inner.lock().unwrap();
+        for (protocol, wanted) in [(Protocol::LocalSend, [true, false]), (Protocol::WireFerry, [false, true])] {
+            let both = |g: &Inner| [Protocol::LocalSend, Protocol::WireFerry].map(|p| g.wanted(p));
+            g.begin(protocol, true);
+            assert_eq!(both(&g), wanted);
+            g.complete(true);
+            assert_eq!(both(&g), [false; 2]);
+            g.fail(true, "x".into());
+            assert_eq!(both(&g), [false; 2]);
+        }
+    }
+
+    #[test]
+    fn stopping_one_protocol_forgets_only_its_devices() {
+        let mut ls = both_running();
+        wireferry::IncomingHandler::discovered(&bridge(&ls), peer("wf-1", "Phone", "1", &[PHONE]));
+        upsert_device(&ls.inner, localsend_device("ls-1", "Phone", "192.168.1.20"), 0);
+        let stop = Arc::new(AtomicBool::new(false));
+        ls.wf_stop = Some(stop.clone());
+        ls.stop_wireferry();
+        assert!(stop.load(Ordering::Relaxed) && ls.wf_stop.is_none());
+        assert_eq!(rows(&ls), [("Phone".to_string(), Protocol::LocalSend)]);
+        wireferry::IncomingHandler::discovered(&bridge(&ls), peer("wf-1", "Phone", "1", &[PHONE]));
+        assert_eq!(ls.snapshot().devices.len(), 1, "a late packet does not bring it back");
+        ls.ls_stop = Some(stop);
+        ls.stop_localsend();
+        assert!(ls.snapshot().devices.is_empty());
+    }
+
+    #[test]
+    fn files_and_folders_can_be_queued_and_a_folder_is_read_only_when_sending() {
+        let dir = TempDir::new("queue");
+        let mut ls = LocalSend::new(HWND::default());
+        ls.queue_files(vec![dir.0.join("a.txt"), dir.0.join("album"), dir.0.join("missing")]);
+        let queued = ls.snapshot().queued;
+        let shown: Vec<(&str, u64, bool)> = queued.iter().map(|q| (q.name.as_str(), q.size, q.is_dir)).collect();
+        assert_eq!(shown, [("a.txt", 3, false), ("album", 0, true)]);
+        let never = AtomicBool::new(false);
+        let sent = expand_folders(&queued, &never).unwrap();
+        let sent: Vec<(&str, u64, bool)> = sent.iter().map(|q| (q.name.as_str(), q.size, q.is_dir)).collect();
+        assert_eq!(sent, [("a.txt", 3, false), ("album/deep/b.txt", 4, false)]);
+        fs::remove_file(dir.0.join("album/deep/b.txt")).unwrap();
+        assert_eq!(expand_folders(&queued[1..], &never).map(|q| q.len()).map_err(|e| wireferry_error(&e)), Err("Không có gì để gửi".into()));
+    }
+
+    #[test]
+    fn files_dropped_during_a_transfer_wait_for_the_next_one() {
+        let dir = TempDir::new("during");
+        let mut ls = LocalSend::new(HWND::default());
+        ls.queue_files(vec![dir.0.join("a.txt")]);
+        let cancel = ls.inner.lock().unwrap().begin(Protocol::WireFerry, true);
+        ls.queue_files(vec![dir.0.join("album")]);
+        show_send_progress(&ls.inner, &cancel, 0.6, 0);
+        show_send_progress(&ls.inner, &cancel, 0.2, 0);
+        assert_eq!(ls.snapshot().transfer.unwrap().progress, 0.6);
+        let phone = localsend_device("x", "Phone", "192.168.1.20");
+        finish_send(&ls.inner, &cancel, &phone, 1, Ok(()), 0);
+        let snap = ls.snapshot();
+        assert!(snap.transfer.unwrap().done);
+        assert_eq!(snap.queued.iter().map(|q| q.name.as_str()).collect::<Vec<_>>(), ["album"]);
+        assert_eq!(ls.take_done_banner(), Some(("LocalSend".into(), "Đã gửi xong sang Phone".into(), None)));
+    }
+
+    #[test]
+    fn a_cancelled_send_never_touches_the_transfer_after_it() {
+        let mut ls = LocalSend::new(HWND::default());
+        let old = ls.inner.lock().unwrap().begin(Protocol::WireFerry, true);
+        ls.cancel_transfer();
+        assert!(old.load(Ordering::Relaxed));
+        let phone = localsend_device("x", "Phone", "192.168.1.20");
+        finish_send(&ls.inner, &old, &phone, 1, Err("late".into()), 0);
+        assert!(ls.snapshot().transfer.is_none());
+        ls.inner.lock().unwrap().begin(Protocol::LocalSend, false);
+        show_send_progress(&ls.inner, &old, 0.9, 0);
+        finish_send(&ls.inner, &old, &phone, 1, Err("late".into()), 0);
+        let now = ls.snapshot().transfer.unwrap();
+        assert!(!now.sending && now.progress == 0.0 && now.error.is_none());
+    }
+
+    #[test]
+    fn the_button_mask_has_a_bit_for_each_part() {
+        let off = Snapshot { localsend_on: false, wireferry_on: false, ..Snapshot::default() };
+        assert_eq!(off.button_mask(), 0);
+        assert_eq!(Snapshot::default().button_mask(), 8 | 16);
+        assert_eq!(Snapshot { localsend_on: true, ..off.clone() }.button_mask(), 8);
+        assert_eq!(Snapshot { wireferry_on: true, ..off.clone() }.button_mask(), 16);
+        let item = QueuedItem { name: "a".into(), size: 1, path: None, text: None, is_dir: false };
+        assert_eq!(Snapshot { queued: vec![item], ..off.clone() }.button_mask(), 1);
+        let transfer = Transfer { sending: true, progress: 0.0, done: false, error: None };
+        assert_eq!(Snapshot { transfer: Some(transfer), ..off.clone() }.button_mask(), 2);
+        let incoming = Incoming { protocol: Protocol::WireFerry, from_alias: "a".into(), from_type: DeviceType::Mobile, file_count: 1, total_bytes: 1, text_preview: None };
+        assert_eq!(Snapshot { incoming: Some(incoming), ..off }.button_mask(), 4);
+    }
+
+    #[test]
+    fn an_accepted_wireferry_offer_runs_to_its_banner() {
+        use wireferry::IncomingHandler;
+        let mut ls = both_running();
+        let wf = bridge(&ls);
+        let (tx, answer) = mpsc::channel();
+        wf.ask("p/1", offer(), tx);
+        let asked = ls.snapshot().incoming.unwrap();
+        assert_eq!((asked.protocol, asked.from_type, asked.file_count), (Protocol::WireFerry, DeviceType::Mobile, 2));
+        let (tx, second) = mpsc::channel();
+        wf.ask("p/2", offer(), tx);
+        assert_eq!(second.recv(), Ok(false), "one question at a time");
+        ls.respond_incoming(true);
+        ls.respond_incoming(false);
+        assert_eq!(answer.recv(), Ok(true));
+        let (tx, third) = mpsc::channel();
+        wf.ask("p/3", offer(), tx);
+        assert_eq!(third.recv(), Ok(false), "busy receiving");
+        wf.progress("p/1", 0.5);
+        wf.progress("p/1", 0.4);
+        wf.progress("p/2", 0.9);
+        let snap = ls.snapshot();
+        assert!(snap.incoming.is_none());
+        assert_eq!(snap.transfer.unwrap().progress, 0.5);
+        wf.finished("p/2", Err("declined".into()));
+        assert!(ls.snapshot().transfer.unwrap().error.is_none());
+        wf.finished("p/1", Ok(received()));
+        assert!(ls.snapshot().transfer.unwrap().done);
+        assert_eq!(ls.take_done_banner(), Some(("WireFerry".into(), "Đã nhận 2 tệp vào Downloads (Phone)".into(), Some("in".into()))));
+    }
+
+    #[test]
+    fn a_wireferry_offer_that_goes_away_leaves_no_error_and_a_broken_one_does() {
+        use wireferry::IncomingHandler;
+        let mut ls = both_running();
+        let wf = bridge(&ls);
+        let ask = |id: &str| {
+            let (tx, answer) = mpsc::channel();
+            wf.ask(id, offer(), tx);
+            answer
+        };
+        let _held = ask("p/1");
+        wf.finished("p/1", Err("stopped".into()));
+        let snap = ls.snapshot();
+        assert!(snap.incoming.is_none() && snap.transfer.is_none());
+
+        let answer = ask("p/2");
+        ls.respond_incoming(false);
+        wf.finished("p/2", Err("declined".into()));
+        assert_eq!(answer.recv(), Ok(false));
+        assert!(ls.snapshot().transfer.is_none());
+
+        let _held = ask("p/3");
+        ls.respond_incoming(true);
+        wf.finished("p/3", Err("the sender stopped the transfer".into()));
+        assert_eq!(ls.snapshot().transfer.unwrap().error.as_deref(), Some("Đã dừng truyền"));
+
+        let _held = ask("p/4");
+        ls.respond_incoming(true);
+        ls.cancel_transfer();
+        wf.finished("p/4", Err("Cancelled by the receiver".into()));
+        assert!(ls.snapshot().transfer.is_none(), "our own cancel is not an error");
+        assert!(ls.take_done_banner().is_none());
+    }
+
+    #[test]
+    fn wireferry_errors_are_told_in_the_language_of_the_app() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        for (raw, shown) in [
+            ("declined", "Declined"),
+            ("no response", "No response"),
+            ("cancelled", "Cancelled"),
+            ("Cancelled by the receiver", "Cancelled"),
+            ("stopped", "Transfer stopped"),
+            ("timed out", "Timed out"),
+            ("WireFerry couldn't confirm this PC", "Device identity changed"),
+            ("Transfer incomplete", "Transfer incomplete"),
+            ("nothing to send", "Nothing to send"),
+            ("invalid message", "Text is too long"),
+            ("LANShare version mismatch: this PC has 0.1", "Unsupported version"),
+            ("connection timed out", "Connection failed"),
+            ("failed to fill whole buffer", "Connection lost"),
+            ("a.txt: denied (os error 5)", "a.txt: denied (os error 5)"),
+        ] {
+            assert_eq!(wireferry_error(raw), shown, "{raw}");
+        }
+        for (code, shown) in [(10061, "Connection failed"), (10054, "Connection lost")] {
+            assert_eq!(wireferry_error(&std::io::Error::from_raw_os_error(code).to_string()), shown);
+        }
     }
 
     #[test]

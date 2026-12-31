@@ -76,6 +76,12 @@ pub fn pretty(value: &J) -> String {
     out
 }
 
+pub fn compact(value: &J) -> String {
+    let mut out = String::new();
+    write_compact(value, &mut out);
+    out
+}
+
 const MAX_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -242,6 +248,34 @@ fn quote(text: &str, out: &mut String) {
     out.push('"');
 }
 
+fn write_compact(value: &J, out: &mut String) {
+    match value {
+        J::Arr(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_compact(item, out);
+            }
+            out.push(']');
+        }
+        J::Obj(items) => {
+            out.push('{');
+            for (i, (key, item)) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                quote(key, out);
+                out.push(':');
+                write_compact(item, out);
+            }
+            out.push('}');
+        }
+        scalar => write(scalar, 0, out),
+    }
+}
+
 fn write(value: &J, depth: usize, out: &mut String) {
     let pad = |n: usize| "  ".repeat(n);
     match value {
@@ -289,6 +323,12 @@ mod tests {
         let J::Obj(items) = &value else { panic!() };
         assert_eq!(items.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["b", "a", "ten"], "order is kept");
         assert_eq!(value.get("ten").and_then(|t| t.get("é")).and_then(J::str), Some("é \u{1F600} \"q\" \\"));
+    }
+
+    #[test]
+    fn compact_text_has_no_padding_and_reads_back_the_same() {
+        let text = r#"{"a":[true,null,"x\ny",2.5e3],"b":{"c":{},"d":[]}}"#;
+        assert_eq!(compact(&parse(text).unwrap()), text);
     }
 
     #[test]
