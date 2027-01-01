@@ -167,6 +167,7 @@ target/release/puw_notch.exe
 # 설치 프로그램을 dist/에 만들기
 powershell -ExecutionPolicy Bypass -File tools/build-dist.ps1
 # -> dist/puw-notch-setup-v<ver>-x64.exe
+# -> dist/puw_notch.exe (standalone)
 ```
 
 테스트는 `cargo test`로 실행합니다. 설정은 `%APPDATA%\PuwNotch\`에 저장되며 `notch.log`도 같은 곳에 있습니다.

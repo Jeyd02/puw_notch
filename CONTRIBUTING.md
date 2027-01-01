@@ -22,7 +22,7 @@ target\release\puw_notch.exe
 
 Quit any running copy from the tray icon first. Windows cannot replace an exe that is in use.
 
-To build the installer into `dist\`:
+To build the installer and the standalone `puw_notch.exe` into `dist\`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/build-dist.ps1

@@ -27,7 +27,10 @@ try {
     $setup = Join-Path $dist "puw-notch-setup-v$ver-x64.exe"
     Copy-Item -Force (Join-Path $targetRoot 'release\puw_notch_setup.exe') $setup
 
-    Get-Item $setup | Select-Object Name, Length, @{Name='KB';Expression={[math]::Round($_.Length/1024,1)}} | Format-Table -AutoSize
+    $standalone = Join-Path $dist 'puw_notch.exe'
+    Copy-Item -Force (Join-Path $targetRoot 'release\puw_notch.exe') $standalone
+
+    Get-Item $setup, $standalone | Select-Object Name, Length, @{Name='KB';Expression={[math]::Round($_.Length/1024,1)}} | Format-Table -AutoSize
 } finally {
     Pop-Location
 }

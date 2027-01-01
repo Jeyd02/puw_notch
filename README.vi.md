@@ -168,6 +168,7 @@ target/release/puw_notch.exe
 # Tạo bản cài đặt vào thư mục dist/
 powershell -ExecutionPolicy Bypass -File tools/build-dist.ps1
 # -> dist/puw-notch-setup-v<ver>-x64.exe
+# -> dist/puw_notch.exe (standalone)
 ```
 
 Chạy kiểm thử bằng `cargo test`. File cài đặt lưu ở `%APPDATA%\PuwNotch\`, kèm file nhật ký `notch.log` cùng thư mục.

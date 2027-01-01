@@ -167,6 +167,7 @@ target/release/puw_notch.exe
 # 构建安装程序到 dist/
 powershell -ExecutionPolicy Bypass -File tools/build-dist.ps1
 # -> dist/puw-notch-setup-v<ver>-x64.exe
+# -> dist/puw_notch.exe (standalone)
 ```
 
 用 `cargo test` 运行测试。设置保存在 `%APPDATA%\PuwNotch\`，`notch.log` 也在那里。

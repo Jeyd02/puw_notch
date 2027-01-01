@@ -167,6 +167,7 @@ target/release/puw_notch.exe
 # インストーラーを dist/ に作成
 powershell -ExecutionPolicy Bypass -File tools/build-dist.ps1
 # -> dist/puw-notch-setup-v<ver>-x64.exe
+# -> dist/puw_notch.exe (standalone)
 ```
 
 テストは `cargo test` で実行します。設定は `%APPDATA%\PuwNotch\` に保存され、`notch.log` も同じ場所にあります。
