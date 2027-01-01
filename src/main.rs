@@ -46,7 +46,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE};
+use windows::Win32::System::Threading::{CreateMutexW, CreateWaitableTimerExW, GetCurrentProcess, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS, ProcessPowerThrottling, SetProcessInformation, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -57,9 +57,9 @@ use notch::{Mode, ALERT_MS, DWELL_MS, STATUS_MS};
 use notch_win::{Look, NotchWin, Want};
 use music::WM_MUSIC;
 use i18n::{fill, tr};
-use audio::{WM_MIC, WM_VOLUME};
+use audio::{WM_MIC, WM_MIC_FOUND, WM_VOLUME};
 use status::{WM_LOCKKEY, WM_VOLUMEKEY};
-use screen::WM_SCREENEVENT;
+use screen::{WM_SCREENEVENT, WM_SCREENS};
 use notify::{Row, RowState, Toast};
 use weather::WM_WEATHER;
 use focus::Focus;
@@ -92,9 +92,11 @@ const PAGE_TRIM_TICKS: u32 = 4;
 fn trim_due(still: u32, after: u32) -> bool {
     still == after || (still > after && still % RETRIM_TICKS == 0)
 }
+const SLOW_TICK_US: u32 = 8_000;
 const FRAME_STALL_MS: u32 = 50;
 const TIMED_FRAME_MS: u32 = 16;
-const MAX_WAITABLES: usize = 63;
+const MAX_WAITABLES: usize = 62;
+const PRECISE_WAIT_MS: u32 = 32;
 const LIQUID_FAST_MS: u32 = 8;
 const LIQUID_IDLE_MS: u32 = 250;
 const LIQUID_BURST: Duration = Duration::from_millis(300);
@@ -210,7 +212,9 @@ struct App {
     banner_paused: bool,
     usb_last: Option<(String, usb::Change, Instant)>,
     last_brightness: Option<u8>,
-    audio: Option<audio::Audio>,
+    audio: audio::Mixer,
+    prober: screen::Prober,
+    display_lit: bool,
     mic_muted: Option<bool>,
     ticks: u8,
     check_ms: u32,
@@ -350,6 +354,7 @@ impl App {
     fn open_window(&self, on: &monitor::Monitor, alerting: bool) -> windows::core::Result<NotchWin> {
         let mut w = NotchWin::open(on, &self.look, self.minimal, self.hud_size)?;
         w.notch.set_live(self.live);
+        w.display_lit = self.display_lit;
         w.renderer.open_apps = self.open_apps;
         w.renderer.nav_labels = self.nav_labels;
         w.renderer.localsend = self.localsend.snapshot();
@@ -436,12 +441,12 @@ impl App {
 
     fn mark_dirty(&mut self, at: usize) {
         let w = &mut self.windows[at];
-        w.dirty |= !w.animating;
+        w.dirty |= !w.in_motion();
     }
 
     fn flush_dirty(&mut self) {
         for at in 0..self.windows.len() {
-            if self.windows[at].dirty && !self.windows[at].animating {
+            if self.windows[at].dirty && !self.windows[at].in_motion() {
                 self.redraw(at);
             }
         }
@@ -513,7 +518,7 @@ impl App {
         w.renderer.banner_queued = self.conn_queue.iter().filter(|t| t.kind() == notify::BannerKind::Notification).count();
         w.renderer.banner_swap = if w.renderer.banner_prev.is_some() { banner_swap(self.banner_at) } else { 1.0 };
         w.icons_morphing = w.renderer.present(w.hwnd, x, y, width, height, w.scale, &view).unwrap_or(false);
-        if w.icons_morphing && !w.animating {
+        if w.icons_morphing && !w.in_motion() {
             self.kick(at);
         }
     }
@@ -643,7 +648,7 @@ impl App {
         for at in 0..self.windows.len() {
             let w = &mut self.windows[at];
             let allowed = self.robot_on && !w.hidden && w.notch.mode == Mode::Collapsed && !w.notch.live;
-            if w.robot.update(idle, allowed) || (w.robot.visible() && !w.animating) {
+            if w.robot.update(idle, allowed) || (w.bars_active(false) && !w.animating) {
                 self.kick(at);
             }
         }
@@ -678,7 +683,7 @@ impl App {
             w.motion.reset();
             unsafe { let _ = ShowWindow(w.hwnd, SW_HIDE); }
             w.renderer.set_moving(false);
-            w.animating = false;
+            (w.animating, w.ambient) = (false, false);
             self.settle_banner(at);
             return;
         }
@@ -707,7 +712,9 @@ impl App {
             self.settle_banner(at);
         }
         let w = &mut self.windows[at];
-        if moving || morphing || banner_swapping || w.icons_morphing || w.bars_active(playing) || w.renderer.slow_frames {
+        let in_motion = moving || morphing || banner_swapping || w.icons_morphing;
+        w.ambient = !in_motion && (w.bars_active(playing) || (w.renderer.slow_frames && w.display_lit));
+        if in_motion || w.ambient {
             return;
         }
         w.animating = false;
@@ -773,15 +780,14 @@ impl App {
         }
     }
 
-    fn refresh_audio(&mut self) {
-        let hwnd = self.host;
-        let Some(a) = &mut self.audio else { return };
-        if a.watch_speaker(hwnd) {
-            connectivity::nudge();
+    fn display_changed(&mut self, lit: bool) {
+        self.display_lit = lit;
+        for w in &mut self.windows {
+            w.display_lit = lit;
         }
-        if a.watch_mic(hwnd) || self.mic_muted.is_none() {
-            self.mic_muted = a.mic_muted();
-        }
+        self.refresh_music();
+        self.refresh_robot();
+        self.sync_check_timer();
     }
 
     fn mic_changed(&mut self, muted: bool) {
@@ -850,20 +856,28 @@ impl App {
         self.listed_apps = items.into_iter().map(|(exe, note)| settings_win::AppItem { exe, note }).collect();
     }
 
-    fn check_screens(&mut self) {
-        let snap = screen::snapshot(&self.own_windows(), !self.stay_over.is_empty());
-        let covered: Vec<RECT> = self.monitors.iter().map(|m| m.rect).filter(|r| snap.covering(*r).is_some()).collect();
-        for at in 0..self.windows.len() {
-            let w = &mut self.windows[at];
-            let cx = w.win.0 + w.win.2 / 2;
-            let pill_w = notch::target(Mode::Collapsed, w.notch.live)[0];
-            let sample = w.notch.is_settled_rest();
-            let elsewhere = covered.iter().any(|r| *r != w.monitor);
-            match screen::check(&snap, cx, w.monitor, w.scale, pill_w, sample, &mut w.last_foreground, elsewhere, &self.stay_over) {
-                screen::Check::Fullscreen => {
-                    let by = snap.covering(self.windows[at].monitor);
-                    self.set_hidden(at, true, by);
-                }
+    fn check_screens(&self) {
+        let places = self.windows.iter().map(|w| screen::Place {
+            hwnd: w.hwnd.0 as isize,
+            center_x: w.win.0 + w.win.2 / 2,
+            monitor: w.monitor,
+            scale: w.scale,
+            pill_w: notch::target(Mode::Collapsed, w.notch.live)[0],
+            sample: w.notch.is_settled_rest(),
+        });
+        self.prober.ask(screen::Question {
+            own: self.own_windows().into_iter().map(|w| w.0 as isize).collect(),
+            monitors: self.monitors.iter().map(|m| m.rect).collect(),
+            places: places.collect(),
+            stay_over: self.stay_over.clone(),
+        });
+    }
+
+    fn take_screens(&mut self) {
+        for screen::Answer { place, check, covered_by } in self.prober.take() {
+            let Some(at) = self.window_at(HWND(place.hwnd as _)) else { continue };
+            match check {
+                screen::Check::Fullscreen => self.set_hidden(at, true, covered_by.map(|by| HWND(by as _))),
                 screen::Check::Settling => {
                     self.set_hidden(at, false, None);
                     self.check_soon();
@@ -871,7 +885,7 @@ impl App {
                 screen::Check::Unknown => self.set_hidden(at, false, None),
                 screen::Check::Busy(busy) => {
                     self.set_hidden(at, false, None);
-                    if sample {
+                    if place.sample && self.windows[at].notch.is_settled_rest() {
                         self.report_busy(at, busy);
                     }
                 }
@@ -993,7 +1007,7 @@ impl App {
         self.check_tasks();
         self.beat();
         let mut lap = Instant::now();
-        let mut laps = [0u32; 6];
+        let mut laps = [0u32; 5];
         let mut mark = |i: usize, lap: &mut Instant| {
             laps[i] = lap.elapsed().as_micros() as u32;
             *lap = Instant::now();
@@ -1029,13 +1043,9 @@ impl App {
             self.clamp_scrolls();
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks % 4 == 0 {
-            self.refresh_audio();
-        }
-        mark(1, &mut lap);
         self.refresh_music();
         self.refresh_robot();
-        mark(2, &mut lap);
+        mark(1, &mut lap);
         let playing = self.track.as_ref().is_some_and(|t| t.playing);
         let ring_due = self.focus.running() && self.ticks % 2 == 0;
         let step = (self.check_ms / CHECK_MS).max(1);
@@ -1063,11 +1073,11 @@ impl App {
         }
         self.check_screens();
 
-        mark(3, &mut lap);
+        mark(2, &mut lap);
         self.remind();
         self.focus_tick();
         self.usage_banner();
-        mark(4, &mut lap);
+        mark(3, &mut lap);
 
         let now = Instant::now();
         if self.conn_list.as_mut().is_some_and(|l| l.expire(now)) {
@@ -1082,11 +1092,11 @@ impl App {
             self.next_connection_banner();
         }
 
-        mark(5, &mut lap);
+        mark(4, &mut lap);
         let total: u32 = laps.iter().sum();
-        if total > 30_000 && self.last_slow_tick.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+        if total > SLOW_TICK_US && self.last_slow_tick.is_none_or(|t| t.elapsed().as_secs() >= 10) {
             self.last_slow_tick = Some(Instant::now());
-            system::log(&format!("slow tick: {} ms (clock+battery {}, audio {}, music+robot {}, screen {}, reminders {}, notifications {} us)", total / 1000, laps[0], laps[1], laps[2], laps[3], laps[4], laps[5]));
+            system::log(&format!("slow tick: {} ms (clock+battery {}, music+robot {}, windows {}, reminders {}, notifications {} us)", total / 1000, laps[0], laps[1], laps[2], laps[3], laps[4]));
         }
         for (at, stale) in stale.into_iter().enumerate() {
             if stale && !self.windows[at].animating {
@@ -2386,11 +2396,8 @@ impl App {
                 let (name, on) = status::lock_state(wp.0);
                 self.show_banner(status_toast(tr("Bàn phím", "Keyboard"), name.to_string(), on_off(on), None, render::ICON_KEYBOARD), STATUS_MS);
             }
-            WM_VOLUMEKEY => {
-                if let Some(a) = &self.audio {
-                    a.volume_key(wp.0 as u16);
-                }
-            }
+            WM_SCREENS => self.take_screens(),
+            WM_VOLUMEKEY => self.audio.volume_key(wp.0 as u16),
             WM_VOLUME => {
                 let (pct, muted) = (wp.0 as u8, lp.0 != 0);
                 let title = if muted { tr("Đã tắt tiếng", "Muted").to_string() } else { format!("{} {pct}%", tr("Âm lượng", "Volume")) };
@@ -2399,13 +2406,15 @@ impl App {
                 self.redraw_resting();
             }
             WM_MIC => self.mic_changed(lp.0 != 0),
+            WM_MIC_FOUND => self.mic_muted = Some(lp.0 != 0),
             WM_POWERBROADCAST if wp.0 as u32 == PBT_APMPOWERSTATUSCHANGE => system::battery_changed(),
             WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
                 let setting = unsafe { (lp.0 as *const POWERBROADCAST_SETTING).as_ref() };
-                let level = setting.and_then(|ps| {
-                    let data = unsafe { std::slice::from_raw_parts(ps.Data.as_ptr(), ps.DataLength as usize) };
-                    status::brightness_setting(&ps.PowerSetting, data)
-                });
+                let data = setting.map(|ps| (&ps.PowerSetting, unsafe { std::slice::from_raw_parts(ps.Data.as_ptr(), ps.DataLength as usize) }));
+                if let Some(lit) = data.and_then(|(setting, data)| status::display_lit(setting, data)) {
+                    self.display_changed(lit);
+                }
+                let level = data.and_then(|(setting, data)| status::brightness_setting(setting, data));
                 if let Some(p) = level {
                     if self.last_brightness.is_some_and(|before| before != p) {
                         self.show_banner(status_toast(tr("Màn hình", "Display"), format!("{} {p}%", tr("Độ sáng", "Brightness")), "", Some(p as f32 / 100.0), render::ICON_BRIGHTNESS), STATUS_MS);
@@ -3395,10 +3404,22 @@ fn wait_for(wants: impl Iterator<Item = Want>) -> WaitMode {
     }
 }
 
+fn precise_timer(ms: u32) -> Option<HANDLE> {
+    thread_local! {
+        static TIMER: Option<HANDLE> = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok();
+    }
+    let timer = TIMER.with(|t| *t).filter(|_| (1..=PRECISE_WAIT_MS).contains(&ms))?;
+    unsafe { SetWaitableTimer(timer, &(ms as i64 * -10_000), 0, None, None, false) }.ok().map(|_| timer)
+}
+
 fn message_wait(waitables: &[HANDLE], ms: u32) -> Option<Option<HANDLE>> {
-    let r = unsafe { MsgWaitForMultipleObjectsEx(Some(waitables).filter(|w| !w.is_empty()), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
-    let signaled = waitables.get(r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize).copied();
-    (r == WAIT_TIMEOUT || signaled.is_some()).then_some(signaled)
+    let timer = precise_timer(ms);
+    let timed = timer.map(|t| [waitables, &[t]].concat());
+    let handles = timed.as_deref().unwrap_or(waitables);
+    let limit = if timer.is_some() { ms + PRECISE_WAIT_MS } else { ms };
+    let r = unsafe { MsgWaitForMultipleObjectsEx(Some(handles).filter(|h| !h.is_empty()), limit, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    let signaled = handles.get(r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize).copied();
+    (r == WAIT_TIMEOUT || signaled.is_some()).then(|| signaled.filter(|h| Some(*h) != timer))
 }
 
 struct MotionProbe {
@@ -3603,7 +3624,9 @@ fn run() -> windows::core::Result<()> {
             banner_paused: false,
             usb_last: None,
             last_brightness: None,
-            audio: audio::Audio::new(),
+            audio: audio::Mixer::start(host),
+            prober: screen::Prober::start(host),
+            display_lit: true,
             mic_muted: None,
             ticks: 0,
             check_ms: CHECK_MS,
@@ -3663,8 +3686,9 @@ fn run() -> windows::core::Result<()> {
             picker_from: None,
         };
         app.localsend.set_protocols(settings.share_localsend, settings.share_wireferry);
-        app.refresh_audio();
-        let _ = RegisterPowerSettingNotification(HANDLE(host.0), &status::VIDEO_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
+        for setting in [&status::VIDEO_BRIGHTNESS, &status::DISPLAY_STATE] {
+            let _ = RegisterPowerSettingNotification(HANDLE(host.0), setting, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
         status::take_volume_keys(settings.volume_keys);
         status::watch_lock_keys(host);
         connectivity::watch(host);
@@ -4392,6 +4416,40 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_that_only_decorates_is_drawn_less_often_and_gives_way_to_a_motion() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            with_notch_class(|| {
+                let look = Look::of(&system::Settings::default());
+                let fast = monitor::Monitor { refresh_hz: Some(240.0), ..test_monitor("fast", 0, 96) };
+                let mut w = NotchWin::open(&fast, &look, false, notch::HudSize::Normal).unwrap();
+                w.start_motion();
+                (w.ambient, w.fresh_motion) = (true, false);
+                assert!(!w.in_motion());
+                assert!(matches!(w.want(w.last_frame), Want::After(15..=17)), "four refreshes of a 240 Hz screen");
+                assert!(!w.is_due(w.last_frame + Duration::from_millis(5), None) && w.is_due(w.last_frame + Duration::from_millis(17), None));
+                w.robot.update(robot::SLEEP_S, true);
+                assert!(matches!(w.want(w.last_frame), Want::After(32..=34)), "asleep: half as often");
+                w.start_motion();
+                assert!(w.in_motion() && w.fresh_motion, "opening it goes back to every refresh at once");
+                assert!(matches!(w.want(w.last_frame), Want::After(1..=4)));
+                w.ambient = true;
+                w.place(&monitor::Monitor { refresh_hz: Some(60.0), ..fast }, notch::HudSize::Normal, false);
+                assert!(matches!(w.want(w.last_frame), Want::After(32..=34)), "asleep on a 60 Hz screen");
+                w.robot = robot::Robot::default();
+                assert!(matches!(w.want(w.last_frame), Want::After(1..=16)), "a 60 Hz screen has no frame to spare");
+                assert!(w.bars_active(true));
+                w.display_lit = false;
+                assert!(!w.bars_active(true), "nobody sees them while the display is off");
+                APP.with(|app| {
+                    let _busy = app.borrow_mut();
+                    drop(w);
+                });
+            });
+        }
+    }
+
+    #[test]
     fn a_page_is_worked_for_while_any_window_shows_it() {
         let work = |windows: &[(Mode, bool, Page)]| open_work(windows.iter().copied());
         assert_eq!(work(&[]), OpenWork::default());
@@ -4418,6 +4476,20 @@ mod tests {
     }
 
     #[test]
+    fn a_short_wait_ends_on_time_and_not_at_the_next_system_tick() {
+        let mut waits: Vec<Duration> = (0..9)
+            .map(|_| {
+                let start = Instant::now();
+                assert_eq!(message_wait(&[], 4), Some(None));
+                start.elapsed()
+            })
+            .collect();
+        waits.sort();
+        assert!(waits[0] >= Duration::from_micros(3_900), "{waits:?}");
+        assert!(waits[4] < Duration::from_millis(8), "the usual 15.6 ms tick would miss three frames at 240 Hz: {waits:?}");
+    }
+
+    #[test]
     fn a_signaled_window_is_told_apart_from_a_message() {
         use windows::Win32::System::Threading::{CreateEventW, SetEvent};
         unsafe {
@@ -4425,6 +4497,7 @@ mod tests {
             assert_eq!(message_wait(&[a, b], 0), Some(None), "timed out");
             SetEvent(b).unwrap();
             assert_eq!(message_wait(&[a, b], 0), Some(Some(b)));
+            assert_eq!(message_wait(&[a, b], 5), Some(Some(b)), "a frame that is ready goes before the timer");
             PostMessageW(None, WM_APP, WPARAM(0), LPARAM(0)).unwrap();
             assert_eq!(message_wait(&[a], 0), None, "a message is handled first");
             assert!(PeekMessageW(&mut MSG::default(), None, WM_APP, WM_APP, PM_REMOVE).as_bool());

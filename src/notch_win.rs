@@ -17,6 +17,8 @@ pub const CLASS: PCWSTR = w!("PuwNotchWindow");
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const FRAME_LATE: Duration = Duration::from_millis(100);
 const FRAME_WITHOUT_WAITABLE: Duration = Duration::from_millis(15);
+const AMBIENT_HZ: f32 = 60.0;
+const ASLEEP_HZ: f32 = 30.0;
 const SHORTEST_FRAME_S: f32 = 0.002;
 const LONGEST_FRAME_S: f32 = 0.016;
 const ZONE_CHECK: Duration = Duration::from_secs(3);
@@ -58,6 +60,16 @@ fn frame_without_waitable(period: Option<f32>) -> Duration {
     period.map_or(FRAME_WITHOUT_WAITABLE, |p| Duration::from_secs_f32(p.clamp(SHORTEST_FRAME_S, LONGEST_FRAME_S)))
 }
 
+fn ambient_gap(period: Option<f32>, hz: f32) -> Option<Duration> {
+    let frame = period.unwrap_or(LONGEST_FRAME_S);
+    let frames = (1.0 / hz / frame).round();
+    (frames >= 2.0).then(|| Duration::from_secs_f32(frames * frame))
+}
+
+fn left_ms(gap: Duration, waited: Duration) -> u32 {
+    gap.saturating_sub(waited).as_millis() as u32
+}
+
 pub fn frame_due(waitable: Option<HANDLE>, signaled: Option<HANDLE>, waited: Duration, period: Option<f32>) -> bool {
     match waitable {
         None => waited >= frame_without_waitable(period),
@@ -78,6 +90,8 @@ pub struct NotchWin {
     pub tracking: bool,
     pub hover_in: bool,
     pub animating: bool,
+    pub ambient: bool,
+    pub display_lit: bool,
     pub fresh_motion: bool,
     pub dirty: bool,
     pub refresh_period: Option<f32>,
@@ -87,7 +101,6 @@ pub struct NotchWin {
     pub robot: robot::Robot,
     pub robot_at: Instant,
     pub hovered_button: Option<Button>,
-    pub last_foreground: Option<(isize, RECT)>,
     pub rested: u32,
     pub liquid_fast_until: Instant,
     pub liquid_polled: Instant,
@@ -157,6 +170,8 @@ impl NotchWin {
             tracking: false,
             hover_in: false,
             animating: false,
+            ambient: false,
+            display_lit: true,
             fresh_motion: false,
             dirty: false,
             refresh_period: None,
@@ -166,7 +181,6 @@ impl NotchWin {
             robot: robot::Robot::default(),
             robot_at: now,
             hovered_button: None,
-            last_foreground: None,
             rested: 0,
             liquid_fast_until: now,
             liquid_polled: now,
@@ -215,7 +229,6 @@ impl NotchWin {
             self.renderer.reset_liquid();
             self.bump_liquid_poll();
         }
-        self.last_foreground = None;
         moved
     }
 
@@ -265,11 +278,12 @@ impl NotchWin {
             return Want::Nothing;
         }
         if self.animating {
+            let waited = now.saturating_duration_since(self.last_frame);
+            if let Some(gap) = self.ambient.then(|| ambient_gap(self.refresh_period, self.ambient_hz())).flatten() {
+                return Want::After(left_ms(gap, waited));
+            }
             return match self.renderer.frame_waitable() {
-                None if self.refresh_period.is_some() => {
-                    let waited = now.saturating_duration_since(self.last_frame);
-                    Want::After(frame_without_waitable(self.refresh_period).saturating_sub(waited).as_millis() as u32)
-                }
+                None if self.refresh_period.is_some() => Want::After(left_ms(frame_without_waitable(self.refresh_period), waited)),
                 waitable => Want::Frame(waitable),
             };
         }
@@ -285,9 +299,18 @@ impl NotchWin {
         }
     }
 
+    pub fn in_motion(&self) -> bool {
+        self.animating && !self.ambient
+    }
+
+    fn ambient_hz(&self) -> f32 {
+        if self.robot.state == robot::State::Asleep { ASLEEP_HZ } else { AMBIENT_HZ }
+    }
+
     pub fn start_motion(&mut self) {
-        if !self.is_gone() && !self.animating {
+        if !self.is_gone() && !self.in_motion() {
             self.animating = true;
+            self.ambient = false;
             self.fresh_motion = true;
             self.dirty = false;
             self.last_frame = Instant::now();
@@ -316,7 +339,7 @@ impl NotchWin {
     pub fn bars_active(&self, playing: bool) -> bool {
         let bars = playing && matches!(self.notch.mode, Mode::Collapsed | Mode::Peek);
         let aurora = playing && self.notch.mode == Mode::Expanded && self.page == Page::Music;
-        !self.hidden && (bars || aurora || self.robot.visible())
+        self.display_lit && !self.hidden && (bars || aurora || self.robot.visible())
     }
 
     pub fn robot_eyes(&mut self, battery: Option<system::Battery>) -> Option<robot::Eyes> {

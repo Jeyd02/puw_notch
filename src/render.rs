@@ -1755,6 +1755,12 @@ impl Renderer {
         self.surface.as_ref().and_then(|s| s.waitable)
     }
 
+    fn claim_frame_slot(&self) {
+        if let Some(h) = self.frame_waitable() {
+            unsafe { windows::Win32::System::Threading::WaitForSingleObject(h, 0) };
+        }
+    }
+
     pub fn reset_placement(&mut self) {
         self.placed = (0, 0, 0, 0);
         self.region = (0, 0, 0, 0);
@@ -3072,6 +3078,7 @@ impl Renderer {
             for layer in [&halo_layer, &ring_layer].into_iter().flatten() {
                 layer.Present(0, DXGI_PRESENT(0)).ok()?;
             }
+            self.claim_frame_slot();
             let shown = self.surface.as_ref().unwrap().swap.Present(sync, DXGI_PRESENT(0));
             if shown == DXGI_ERROR_DEVICE_REMOVED || shown == DXGI_ERROR_DEVICE_RESET {
                 self.lose_device(&format!("Present returned {shown:?}"))?;

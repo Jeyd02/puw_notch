@@ -54,9 +54,19 @@ pub fn lock_state(vk: usize) -> (&'static str, bool) {
 
 pub const VIDEO_BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
 
-pub fn brightness_setting(setting: &GUID, data: &[u8]) -> Option<u8> {
+pub const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+
+fn setting_value(setting: &GUID, wanted: &GUID, data: &[u8]) -> Option<u32> {
     let raw = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
-    (*setting == VIDEO_BRIGHTNESS).then(|| raw.min(100) as u8)
+    (setting == wanted).then_some(raw)
+}
+
+pub fn brightness_setting(setting: &GUID, data: &[u8]) -> Option<u8> {
+    setting_value(setting, &VIDEO_BRIGHTNESS, data).map(|raw| raw.min(100) as u8)
+}
+
+pub fn display_lit(setting: &GUID, data: &[u8]) -> Option<bool> {
+    setting_value(setting, &DISPLAY_STATE, data).map(|state| state != 0)
 }
 
 #[cfg(test)]
@@ -67,6 +77,13 @@ mod tests {
     fn volume_keys() {
         assert!(is_volume_key(VK_VOLUME_UP.0 as u32) && is_volume_key(VK_VOLUME_DOWN.0 as u32) && is_volume_key(VK_VOLUME_MUTE.0 as u32));
         assert!(!is_volume_key(VK_CAPITAL.0 as u32));
+    }
+
+    #[test]
+    fn a_dimmed_display_still_counts_as_lit() {
+        let lit = |state: u32| display_lit(&DISPLAY_STATE, &state.to_le_bytes());
+        assert_eq!((lit(0), lit(1), lit(2)), (Some(false), Some(true), Some(true)));
+        assert_eq!(display_lit(&VIDEO_BRIGHTNESS, &0u32.to_le_bytes()), None, "other setting");
     }
 
     #[test]

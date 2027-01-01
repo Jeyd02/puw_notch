@@ -166,6 +166,7 @@ impl Renderer {
             if self.grab {
                 self.grab_frame()?;
             }
+            self.claim_frame_slot();
             self.surface.as_ref().unwrap().swap.Present(1, DXGI_PRESENT(0)).ok()?;
         }
         Ok(())

@@ -1,4 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
 
 use windows::core::{w, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM};
@@ -12,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::notch;
 
 pub const WM_SCREENEVENT: u32 = WM_APP + 11;
+pub const WM_SCREENS: u32 = WM_APP + 20;
 static HOOK_TARGET: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
@@ -58,6 +61,7 @@ pub fn watch(hwnd: HWND) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Check {
     Fullscreen,
     Busy(bool),
@@ -398,7 +402,7 @@ fn monitor_is_fullscreen(monitor: RECT, windows: &[TopWindow], fg_rect: Option<R
     fg_monitor.is_none_or(|on| on == monitor)
 }
 
-pub struct Snapshot {
+struct Snapshot {
     fg: Option<(HWND, RECT)>,
     fg_exe: Option<String>,
     fg_monitor: Option<RECT>,
@@ -447,7 +451,7 @@ fn windows_top_to_bottom() -> impl Iterator<Item = HWND> {
     std::iter::successors(top, |w| unsafe { GetWindow(*w, GW_HWNDNEXT) }.ok()).take_while(|w| !w.is_invalid()).take(WALK_MAX)
 }
 
-pub fn snapshot(own: &[HWND], resolve_fg_exe: bool) -> Snapshot {
+fn snapshot(own: &[HWND], resolve_fg_exe: bool) -> Snapshot {
     let front = Some(unsafe { GetForegroundWindow() }).filter(|fg| is_app_window(*fg, own));
     let windows = windows_top_to_bottom()
         .filter(|w| is_app_window(*w, own) && (front == Some(*w) || !is_overlay(*w)) && !is_cloaked(*w))
@@ -465,7 +469,7 @@ pub fn snapshot(own: &[HWND], resolve_fg_exe: bool) -> Snapshot {
     }
 }
 
-pub fn check(snap: &Snapshot, center_x: i32, monitor: RECT, scale: f32, pill_w: f32, sample: bool, last: &mut Option<(isize, RECT)>, other_fullscreen: bool, stay_over: &[String]) -> Check {
+fn check(snap: &Snapshot, center_x: i32, monitor: RECT, scale: f32, pill_w: f32, sample: bool, last: &mut Option<(isize, RECT)>, other_fullscreen: bool, stay_over: &[String]) -> Check {
     if monitor_is_fullscreen(monitor, &snap.windows, snap.fg.map(|(_, r)| r), snap.fg_monitor, snap.shell_fullscreen, other_fullscreen) {
         return Check::Fullscreen;
     }
@@ -495,6 +499,87 @@ pub fn check(snap: &Snapshot, center_x: i32, monitor: RECT, scale: f32, pill_w: 
     answer.map_or(Check::Unknown, Check::Busy)
 }
 
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub hwnd: isize,
+    pub center_x: i32,
+    pub monitor: RECT,
+    pub scale: f32,
+    pub pill_w: f32,
+    pub sample: bool,
+}
+
+impl Place {
+    fn same_spot(&self, other: &Place) -> bool {
+        (self.hwnd, self.monitor, self.scale) == (other.hwnd, other.monitor, other.scale)
+    }
+}
+
+pub struct Question {
+    pub own: Vec<isize>,
+    pub monitors: Vec<RECT>,
+    pub places: Vec<Place>,
+    pub stay_over: Vec<String>,
+}
+
+pub struct Answer {
+    pub place: Place,
+    pub check: Check,
+    pub covered_by: Option<isize>,
+}
+
+type Seen = Vec<(Place, Option<(isize, RECT)>)>;
+
+fn answer(q: &Question, seen: &mut Seen) -> Vec<Answer> {
+    let own: Vec<HWND> = q.own.iter().map(|h| HWND(*h as _)).collect();
+    let snap = snapshot(&own, !q.stay_over.is_empty());
+    let covered: Vec<RECT> = q.monitors.iter().copied().filter(|r| snap.covering(*r).is_some()).collect();
+    let before = std::mem::take(seen);
+    q.places
+        .iter()
+        .map(|p| {
+            let mut last = before.iter().find(|(b, _)| b.same_spot(p)).and_then(|(_, last)| *last);
+            let elsewhere = covered.iter().any(|r| *r != p.monitor);
+            let check = check(&snap, p.center_x, p.monitor, p.scale, p.pill_w, p.sample, &mut last, elsewhere, &q.stay_over);
+            seen.push((*p, last));
+            Answer { place: *p, check, covered_by: snap.covering(p.monitor).map(|w| w.0 as isize) }
+        })
+        .collect()
+}
+
+pub struct Prober {
+    questions: Sender<Question>,
+    answers: Arc<Mutex<Vec<Answer>>>,
+}
+
+impl Prober {
+    pub fn start(host: HWND) -> Self {
+        let (questions, asked) = channel::<Question>();
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let (found, host) = (answers.clone(), host.0 as isize);
+        crate::system::spawn("screen-probe", move || {
+            let mut seen = Seen::new();
+            while let Ok(first) = asked.recv() {
+                let newest = asked.try_iter().last().unwrap_or(first);
+                let now = answer(&newest, &mut seen);
+                if let Ok(mut found) = found.lock() {
+                    *found = now;
+                }
+                unsafe { let _ = PostMessageW(Some(HWND(host as _)), WM_SCREENS, WPARAM(0), LPARAM(0)); }
+            }
+        });
+        Prober { questions, answers }
+    }
+
+    pub fn ask(&self, question: Question) {
+        let _ = self.questions.send(question);
+    }
+
+    pub fn take(&self) -> Vec<Answer> {
+        self.answers.lock().map_or_else(|_| Vec::new(), |mut found| std::mem::take(&mut *found))
+    }
+}
+
 fn reaches_pill(r: RECT, center_x: i32, top: i32, scale: f32, pill_w: f32) -> bool {
     let half = (body_half(pill_w) * scale) as i32;
     let sh = (PILL_H * scale) as i32;
@@ -503,8 +588,10 @@ fn reaches_pill(r: RECT, center_x: i32, top: i32, scale: f32, pill_w: f32) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{always_busy, app_allowed, body_half, check, clip_span, covers_monitor, deciding_window, exe_candidates, focus_exe, focus_pid, focus_window, is_empty_title, launch_plan, merge_app_items, monitor_is_fullscreen, normalize_app_key, normalize_app_list, overhangs_monitor, reaches_pill, toggle_app, window_exe, Check, LaunchPlan, RunningApp, Snapshot, TopWindow, HTCAPTION};
+    use super::{always_busy, app_allowed, body_half, check, clip_span, covers_monitor, deciding_window, exe_candidates, focus_exe, focus_pid, focus_window, is_empty_title, launch_plan, merge_app_items, monitor_is_fullscreen, normalize_app_key, normalize_app_list, overhangs_monitor, reaches_pill, toggle_app, window_exe, Check, LaunchPlan, Place, Prober, Question, RunningApp, Snapshot, TopWindow, HTCAPTION, WM_SCREENS};
+    use windows::core::w;
     use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::*;
 
     #[test]
     fn uwp_and_office_titlebars_always_shrink_the_notch() {
@@ -786,6 +873,47 @@ mod tests {
         assert!(matches!(fullscreen, (Check::Fullscreen, Check::Fullscreen)));
         assert_eq!(exe, normalize_app_key(&std::env::current_exe().unwrap().to_string_lossy()));
         assert_eq!(window_exe(HWND::default()), None);
+    }
+
+    fn place(center_x: i32, pill_w: f32) -> Place {
+        Place { hwnd: 7, center_x, monitor: rect(-30_000, -30_000, -28_000, -29_000), scale: 1.0, pill_w, sample: false }
+    }
+
+    #[test]
+    fn a_question_is_answered_from_another_thread_and_only_the_newest_one_counts() {
+        unsafe {
+            let host = CreateWindowExW(Default::default(), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+            let prober = Prober::start(host);
+            assert!(prober.take().is_empty(), "nothing was asked yet");
+            for center_x in 1..=20 {
+                prober.ask(Question { own: Vec::new(), monitors: Vec::new(), places: vec![place(center_x, 150.0)], stay_over: Vec::new() });
+            }
+            let asked = std::time::Instant::now();
+            let mut newest = None;
+            while newest != Some(20) && asked.elapsed().as_secs() < 10 {
+                let mut told = MSG::default();
+                if PeekMessageW(&mut told, Some(host), WM_SCREENS, WM_SCREENS, PM_REMOVE).as_bool() {
+                    for answer in prober.take() {
+                        assert_eq!((answer.place.hwnd, answer.check, answer.covered_by), (7, Check::Busy(false), None));
+                        assert!(newest < Some(answer.place.center_x), "an older answer never replaces a newer one");
+                        newest = Some(answer.place.center_x);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(newest, Some(20));
+            assert!(prober.take().is_empty(), "an answer is used once");
+            DestroyWindow(host).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_keeps_its_history_until_it_moves_to_another_screen() {
+        let before = place(0, 150.0);
+        assert!(before.same_spot(&place(40, 260.0)), "a pill that grew for music is still the same pill");
+        assert!(!before.same_spot(&Place { hwnd: 8, ..before }));
+        assert!(!before.same_spot(&Place { scale: 1.5, ..before }));
+        assert!(!before.same_spot(&Place { monitor: rect(0, 0, 1920, 1080), ..before }));
     }
 
     #[test]
