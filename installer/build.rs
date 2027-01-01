@@ -3,7 +3,7 @@ use flate2::Compression;
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -13,7 +13,7 @@ fn main() {
     let target_root = env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .ok()
-        .or_else(|| out_dir.ancestors().nth(4).map(PathBuf::from))
+        .or_else(|| target_root_of(&out_dir))
         .unwrap_or_else(|| root.join("target"));
     let release_exe = target_root.join("release").join("puw_notch.exe");
 
@@ -30,6 +30,8 @@ fn main() {
     if release_exe.exists() {
         let bytes = fs::read(&release_exe).expect("failed to read target/release/puw_notch.exe");
         encoder.write_all(&bytes).expect("failed to compress payload");
+    } else if env::var("PROFILE").as_deref() == Ok("release") {
+        panic!("{} is missing: run `cargo build --release` first, or the installer has no app to install", release_exe.display());
     }
     encoder.finish().expect("failed to finalize gzip payload");
 
@@ -40,6 +42,11 @@ fn main() {
     let out_res = out_dir.join("puw_setup.res");
     fs::write(&out_res, res).expect("failed to write setup resource");
     println!("cargo:rustc-link-arg-bins={}", out_res.display());
+}
+
+fn target_root_of(out_dir: &Path) -> Option<PathBuf> {
+    let build = out_dir.ancestors().find(|dir| dir.ends_with("build"))?;
+    build.ancestors().nth(2).map(PathBuf::from)
 }
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
