@@ -95,6 +95,7 @@ use crate::weather;
 pub struct View<'a> {
     pub mode: Mode,
     pub size: [f32; 3],
+    pub goal: [f32; 3],
     pub time: &'a str,
     pub date: &'a str,
     pub battery: Option<Battery>,
@@ -433,6 +434,17 @@ fn window_over(canvas: (i32, i32, i32, i32), region: (i32, i32, i32, i32)) -> (i
 
 fn region_union(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
     (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+const SPRING_ROOM: f32 = 1.025;
+const BUBBLE_ROOM: f32 = 1.15;
+
+fn motion_region(moving: bool, held: (i32, i32, i32, i32), region: (i32, i32, i32, i32), envelope: Option<(i32, i32, i32, i32)>) -> (i32, i32, i32, i32) {
+    if !moving {
+        return region;
+    }
+    let wanted = envelope.map_or(region, |e| region_union(region, e));
+    if held.2 > held.0 { region_union(held, wanted) } else { wanted }
 }
 
 /// The region in screen coordinates, kept inside the canvas.
@@ -1782,14 +1794,10 @@ impl Renderer {
         self.liquid.as_ref().map_or(default_ms, |pass| pass.wait_ms(now, default_ms))
     }
 
-    /// The window hugs the notch, page or banner on every frame and stays centred at the top of the screen, so window
-    /// captures and the mouse beside it are never caught by a wide empty window. The picture is shifted against the
-    /// window by its left edge. While the notch moves the window also covers last frame's region, because the picture
-    /// on screen is one frame behind the window and would otherwise lose its edge for a frame while shrinking.
-    fn place(&mut self, hwnd: HWND, at: (i32, i32, i32, i32), region: (i32, i32, i32, i32)) {
+    fn place(&mut self, hwnd: HWND, at: (i32, i32, i32, i32), region: (i32, i32, i32, i32), envelope: Option<(i32, i32, i32, i32)>) {
         unsafe {
-            let target = if self.moving && self.region.2 > self.region.0 { region_union(self.region, region) } else { region };
-            self.region = region;
+            let target = motion_region(self.moving, self.region, region, envelope);
+            self.region = target;
             let (shift, window) = window_over(at, target);
             self.notch_area = region_on_screen(at, target);
             if shift != self.shift {
@@ -1799,7 +1807,8 @@ impl Renderer {
                 }
             }
             let mut actual = RECT::default();
-            let drifted = GetWindowRect(hwnd, &mut actual).is_ok()
+            let drifted = !self.moving
+                && GetWindowRect(hwnd, &mut actual).is_ok()
                 && (actual.left, actual.top, actual.right - actual.left, actual.bottom - actual.top) != window;
             if window != self.placed || drifted {
                 self.placed = window;
@@ -3069,17 +3078,30 @@ impl Renderer {
                 return Ok(true);
             }
             shown.ok()?;
-            let reach = if open > 0.0 { (SHADOW_STEPS as f32 * SHADOW_STEP + SHADOW_DY) * s } else { 0.0 };
             let rim = if liquid_rendered { RIM_SHADOW * s } else { 0.0 };
-            let reach = reach.max(rim);
-            let reach_below = if open > 0.0 { reach } else { CLOSED_MARGIN_BELOW * s };
-            let nh_hit = if self.nav_open && v.mode == Mode::Expanded { nh.max((panel_size(v.page)[1] + nav_extra(self.nav_labels)) * s) } else { nh };
-            let (right, bottom) = match bubble_c {
-                Some((bx, by, rx, ry)) => ((r + ear + reach).max(bx + rx + rim.max(1.0)), (gy + nh_hit + reach_below).max(gy + by + ry + rim.max(1.0))),
-                None => (r + ear + reach, gy + nh_hit + reach_below),
+            let nav_h = if self.nav_open && v.mode == Mode::Expanded { (panel_size(v.page)[1] + nav_extra(self.nav_labels)) * s } else { 0.0 };
+            let style = self.style;
+            let hug = |size: [f32; 3], bubble: Option<(f32, f32, f32, f32)>| {
+                let (half, nh) = (size[0] * s / 2.0, size[1] * s);
+                let open = nh > 39.0 * s;
+                let gy = (style.gap_at(size[1]) * s).round();
+                let ear = if style == notch::Style::Pill { 0.0 } else { notch::ear(size[1]) * s };
+                let reach = if open { ((SHADOW_STEPS as f32 * SHADOW_STEP + SHADOW_DY) * s).max(rim) } else { rim };
+                let below = if open { reach } else { CLOSED_MARGIN_BELOW * s };
+                let (mut right, mut bottom) = (cx + half + ear + reach, gy + nh.max(nav_h) + below);
+                if let Some((bx, by, rx, ry)) = bubble {
+                    (right, bottom) = (right.max(bx + rx + rim.max(1.0)), bottom.max(gy + by + ry + rim.max(1.0)));
+                }
+                (((cx - half - ear - reach).floor() as i32).max(0), 0, (right.ceil() as i32).min(w), (bottom.ceil() as i32).min(h))
             };
-            let region = (((l - ear - reach).floor() as i32).max(0), 0, (right.ceil() as i32).min(w), (bottom.ceil() as i32).min(h));
-            self.place(hwnd, (x, y, w, h), region);
+            let envelope = (self.moving && (v.size != v.goal || v.bubble.is_some())).then(|| {
+                let [gw, gh, gr] = v.goal;
+                let size = [gw * SPRING_ROOM, gh * SPRING_ROOM, gr];
+                let settled = v.bubble.filter(|_| matches!(v.mode, Mode::Collapsed | Mode::Peek)).map(|b| Bubble { t: 1.0, size: BUBBLE_ROOM, ..b });
+                hug(size, settled.and_then(|b| bubble::bubble_shape(style == notch::Style::Pill, cx + size[0] * s / 2.0, size[1] * s, s, &b)))
+            });
+            let region = hug(v.size, bubble_c);
+            self.place(hwnd, (x, y, w, h), region, envelope);
             let lyrics_run = !lyric_heights.is_empty() && v.music.is_some_and(|t| t.playing);
             self.slow_frames = lyrics_run;
             let sun_moving = v.sun_view && v.weather.sun.is_some() && (v.chart_age < sun_path::WALK_S || self.sun_swapping());
@@ -3204,7 +3226,7 @@ mod tests {
             renderer.glass = false;
             let toast = Toast { app: "Claude".into(), title: "x".into(), body: "y".into(), level: None, icon: None, image: None, open: None, badge: None, choices: Vec::new(), app_id: None, rows: Vec::new() };
             let (wx, health, idle_focus) = (weather::State::default(), Health::default(), Focus::default());
-            macro_rules! view { ($mode:expr, $banner:expr) => { View { mode: $mode, size: [520.0, 139.0, 24.0], time: "20:49", date: "T2, 26/10",
+            macro_rules! view { ($mode:expr, $banner:expr) => { View { mode: $mode, size: [520.0, 139.0, 24.0], goal: [520.0, 139.0, 24.0], time: "20:49", date: "T2, 26/10",
                 battery: Some(Battery { percent: 76, charging: false, saver: false }), banner: $banner, music: None, live: false, robot: None, phase: 0.0,
                 banner_age: 2.0, lyrics: false, hovered: None, page: Page::Health, morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3238,7 +3260,7 @@ mod tests {
             let (wx, health, idle_focus) = (weather::State::default(), Health::default(), Focus::default());
             let ph = panel_size(Page::Todo)[1];
             let view = View {
-                mode: Mode::Expanded, size: [480.0, ph, 28.0], time: "20:49", date: "T2, 26/10",
+                mode: Mode::Expanded, size: [480.0, ph, 28.0], goal: [480.0, ph, 28.0], time: "20:49", date: "T2, 26/10",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0,
                 banner_age: 0.0, lyrics: false, hovered: None, page: Page::Todo, morph: None,
                 todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C,
@@ -3319,7 +3341,7 @@ mod tests {
             let (wx, health, idle_focus) = (weather::State::default(), Health::default(), Focus::default());
             let ph = panel_size(Page::Todo)[1];
             let view = View {
-                mode: Mode::Expanded, size: [480.0, ph, 28.0], time: "20:49", date: "T2, 26/10",
+                mode: Mode::Expanded, size: [480.0, ph, 28.0], goal: [480.0, ph, 28.0], time: "20:49", date: "T2, 26/10",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0,
                 banner_age: 0.0, lyrics: false, hovered: None, page: Page::Todo, morph: None,
                 todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C,
@@ -3404,7 +3426,7 @@ mod tests {
             let (w, h) = (900i32, 330i32);
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!("Banner bottom"), WS_POPUP, 0, 0, w, h, None, None, None, None).unwrap();
             let (wx, health, idle_focus) = (weather::State::default(), Health::default(), Focus::default());
-            macro_rules! view { ($h:expr) => { View { mode: Mode::Alert, size: [420.0, $h, 24.0], time: "20:49", date: "T2, 26/10",
+            macro_rules! view { ($h:expr) => { View { mode: Mode::Alert, size: [420.0, $h, 24.0], goal: [420.0, $h, 24.0], time: "20:49", date: "T2, 26/10",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Todo,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3444,7 +3466,7 @@ mod tests {
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!("Nav glide"), WS_POPUP, 0, 0, w, h, None, None, None, None).unwrap();
             let (wx, health, idle_focus) = (weather::State::default(), Health::default(), Focus::default());
             let ph = panel_size(Page::Todo)[1];
-            macro_rules! view { ($morph:expr) => { View { mode: Mode::Expanded, size: [480.0, ph + NAV_EXTRA, 28.0], time: "20:49", date: "T2, 26/10",
+            macro_rules! view { ($morph:expr) => { View { mode: Mode::Expanded, size: [480.0, ph + NAV_EXTRA, 28.0], goal: [480.0, ph + NAV_EXTRA, 28.0], time: "20:49", date: "T2, 26/10",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Todo,
                 morph: $morph, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3483,7 +3505,7 @@ mod tests {
                 place: Some(weather::Place { name: "Hà Nội".into(), lat: 21.0, lon: 105.8 }),
                 now: Some(weather::Now { temp: 29.0, feels: 31.0, humidity: 77.0, wind: 6.0, sky: weather::Sky::Clear, day: true }),
                 updated, ..weather::State::default() };
-            macro_rules! view { ($wx:expr, $h:expr) => { View { mode: Mode::Expanded, size: [480.0, $h, 28.0], time: "08:14", date: "T5, 05/11",
+            macro_rules! view { ($wx:expr, $h:expr) => { View { mode: Mode::Expanded, size: [480.0, $h, 28.0], goal: [480.0, $h, 28.0], time: "08:14", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Weather,
                 morph: None, todos: &[], notes: &[], weather: $wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3518,7 +3540,7 @@ mod tests {
                 place: Some(weather::Place { name: "Hà Nội".into(), lat: 21.0, lon: 105.8 }),
                 now: Some(weather::Now { temp: 29.0, feels: 31.0, humidity: 77.0, wind: 6.0, sky: weather::Sky::Clear, day: true }),
                 sun: Some(weather::Sun { rise: 342, set: 1068 }), ..weather::State::default() };
-            macro_rules! view { ($minute:expr) => { View { mode: Mode::Expanded, size: [480.0, ph, 28.0], time: "17:48", date: "T5, 05/11",
+            macro_rules! view { ($minute:expr) => { View { mode: Mode::Expanded, size: [480.0, ph, 28.0], goal: [480.0, ph, 28.0], time: "17:48", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Weather,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: true, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3559,7 +3581,7 @@ mod tests {
                 place: Some(weather::Place { name: "Hà Nội".into(), lat: 21.0, lon: 105.8 }),
                 now: Some(weather::Now { temp: 29.0, feels: 31.0, humidity: 77.0, wind: 6.0, sky: weather::Sky::Clear, day: true }),
                 hours, ..weather::State::default() };
-            macro_rules! view { ($mode:expr, $size:expr, $page:expr, $minute:expr) => { View { mode: $mode, size: $size, time: "14:00", date: "T5, 05/11",
+            macro_rules! view { ($mode:expr, $size:expr, $page:expr, $minute:expr) => { View { mode: $mode, size: $size, goal: $size, time: "14:00", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: $page,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3595,7 +3617,7 @@ mod tests {
                 now: Some(weather::Now { temp: 29.0, feels: 31.0, humidity: 77.0, wind: 6.0, sky: weather::Sky::Clear, day: true }),
                 sun: Some(weather::Sun { rise: 342, set: 1068 }),
                 hours, ..weather::State::default() };
-            macro_rules! view { ($sun:expr, $minute:expr) => { View { mode: Mode::Expanded, size: [480.0, ph, 28.0], time: "14:00", date: "T5, 05/11",
+            macro_rules! view { ($sun:expr, $minute:expr) => { View { mode: Mode::Expanded, size: [480.0, ph, 28.0], goal: [480.0, ph, 28.0], time: "14:00", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Weather,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 5.0, chart_age: 5.0, unit: weather::Unit::C, sun_view: $sun, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3656,7 +3678,7 @@ mod tests {
                 now: Some(weather::Now { temp: 29.0, feels: 31.0, humidity: 77.0, wind: 6.0, sky: weather::Sky::Clear, day: true }),
                 sun: Some(weather::Sun { rise: 342, set: 1068 }),
                 hours, ..weather::State::default() };
-            let view = |sun_view: bool, chart_age: f32| View { mode: Mode::Expanded, size: [480.0, panel_size(Page::Weather)[1], 28.0], time: "14:00", date: "T5, 05/11",
+            let view = |sun_view: bool, chart_age: f32| View { mode: Mode::Expanded, size: [480.0, panel_size(Page::Weather)[1], 28.0], goal: [480.0, panel_size(Page::Weather)[1], 28.0], time: "14:00", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Weather,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age, unit: weather::Unit::C, sun_view, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3687,7 +3709,7 @@ mod tests {
             use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let (health, idle_focus, wx) = (Health::default(), Focus::default(), weather::State::default());
-            let view = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), time: "14:00", date: "T5, 05/11",
+            let view = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), goal: target(Mode::Collapsed, false), time: "14:00", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Music,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 5.0, chart_age: 5.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3723,7 +3745,7 @@ mod tests {
             let hours: Vec<weather::Hour> = (0..24).map(|i| weather::Hour { hour: ((12 + i) % 24) as u8, temp: 20.0 + (i % 5) as f32, rain: 0, wind: 5.0, sky: weather::Sky::Clear, day: true }).collect();
             let wx = weather::State { place: Some(weather::Place { name: "Hà Nội".into(), lat: 21.0, lon: 105.8 }),
                 now: Some(weather::Now { temp: 29.0, feels: 31.0, humidity: 77.0, wind: 6.0, sky: weather::Sky::Clear, day: true }), hours, ..weather::State::default() };
-            let view = View { mode: Mode::Expanded, size: [480.0, ph, 28.0], time: "14:00", date: "T5, 05/11",
+            let view = View { mode: Mode::Expanded, size: [480.0, ph, 28.0], goal: [480.0, ph, 28.0], time: "14:00", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Weather,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 5.0, chart_age: 5.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3772,7 +3794,7 @@ mod tests {
                     let mut pass = liquid::LiquidPass::new(&r.d3d).unwrap();
                     pass.hold_backdrop(&r.d3d, w as u32, h as u32, &white).unwrap();
                     r.liquid = Some(pass);
-                    let v = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), time: "14:00", date: "T5, 05/11",
+                    let v = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), goal: target(Mode::Collapsed, false), time: "14:00", date: "T5, 05/11",
                         battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 9.0, lyrics: false, hovered: None, page: Page::Todo,
                         morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble,
                         list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3815,7 +3837,7 @@ mod tests {
             let hours: Vec<weather::Hour> = (0..24).map(|i| weather::Hour { hour: ((12 + i) % 24) as u8, temp: 20.0 + (i % 5) as f32, rain: 0, wind: 5.0, sky: weather::Sky::Clear, day: true }).collect();
             let wx = weather::State { place: Some(weather::Place { name: "Hà Nội".into(), lat: 21.0, lon: 105.8 }),
                 now: Some(weather::Now { temp: 29.0, feels: 31.0, humidity: 77.0, wind: 6.0, sky: weather::Sky::Clear, day: true }), hours, ..weather::State::default() };
-            let view = |mode: Mode, height: f32| View { mode, size: [480.0, height, 28.0], time: "14:00", date: "T5, 05/11",
+            let view = |mode: Mode, height: f32| View { mode, size: [480.0, height, 28.0], goal: [480.0, height, 28.0], time: "14:00", date: "T5, 05/11",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 9.0, lyrics: false, hovered: None, page: Page::Weather,
                 morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -3846,7 +3868,7 @@ mod tests {
             let (w, h) = (530i32, 210i32);
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!("Bubble ring"), WS_POPUP, 0, 0, w, h, None, None, None, None).unwrap();
             let (wx, health, focus) = (weather::State::default(), Health::default(), Focus::default());
-            let view = |kind: BubbleKind| View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), time: "12:00", date: "30/10",
+            let view = |kind: BubbleKind| View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), goal: target(Mode::Collapsed, false), time: "12:00", date: "30/10",
                 battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 9.0,
                 lyrics: false, hovered: None, page: Page::Notify, morph: None, todos: &[], notes: &[],
                 weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(),
@@ -3940,7 +3962,7 @@ mod tests {
             renderer.icon_loader.pending.insert("PuwNotch.HungIcon".into());
             let track = Track { art_key: 7, ..Track::default() };
             let note = Note { app: "Test".into(), id: "PuwNotch.NewIcon".into(), title: "Test".into(), body: String::new(), at: 0, open: None };
-            let mut view = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), time: "12:00", date: "30/10",
+            let mut view = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), goal: target(Mode::Collapsed, false), time: "12:00", date: "30/10",
                 battery: None, banner: None, music: Some(&track), live: false, robot: None, phase: 0.0, banner_age: 9.0,
                 lyrics: false, hovered: None, page: Page::Notify, morph: None, todos: &[], notes: std::slice::from_ref(&note),
                 weather: &weather::State::default(), page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
@@ -4205,7 +4227,7 @@ mod tests {
                 art: preview_cover(), art_key: 1, ..Default::default() };
             let mut size = target(Mode::Expanded, false);
             size[0] += LYRICS_EXTRA_W;
-            let view = View { mode: Mode::Expanded, size, time: "23:16", date: "T7, 24/10", battery: Some(Battery { percent: 70, charging: true, saver: false }),
+            let view = View { mode: Mode::Expanded, size, goal: size, time: "23:16", date: "T7, 24/10", battery: Some(Battery { percent: 70, charging: true, saver: false }),
                 banner: None, music: Some(&track), live: true, robot: None, phase: 0.0, banner_age: 0.0, lyrics: true, hovered: None, page: Page::Music,
                 morph: None, todos: &[], notes: &[], weather: &weather::State::default(), page_age: 0.0, chart_age: 0.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -4245,7 +4267,7 @@ mod tests {
                 lyrics: Arc::new(vec![(0, "la la".into())]), ..Default::default() };
             let mut size = target(Mode::Expanded, false);
             size[0] += LYRICS_EXTRA_W;
-            let view = View { mode: Mode::Expanded, size, time: "23:16", date: "T7, 24/10",
+            let view = View { mode: Mode::Expanded, size, goal: size, time: "23:16", date: "T7, 24/10",
                 battery: Some(Battery { percent: 70, charging: true, saver: false }), banner: None, music: Some(&track),
                 live: true, robot: None, phase: 0.0, banner_age: 0.0, lyrics: true, hovered: None, page: Page::Music,
                 morph: None, todos: &[], notes: &[], weather: &weather::State::default(), page_age: 0.0, chart_age: 0.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
@@ -4296,7 +4318,7 @@ mod tests {
             renderer.glass = false;
             let mut sheet = Vec::new();
             for (tasks, settings, typed) in frames {
-                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), time: "10:00", date: "T6, 13/11", battery: Some(Battery { percent: 82, charging: false, saver: false }),
+                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), goal: target(Mode::Expanded, false), time: "10:00", date: "T6, 13/11", battery: Some(Battery { percent: 82, charging: false, saver: false }),
                     banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Task,
                     morph: None, todos: &[], notes: &[], weather: &weather::State::default(), page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(),
                     task: TaskView { tasks: Some(tasks), now, sel: Some(if settings == Some(Card::TaskDate) { 2 } else { 0 }), pick: (settings == Some(Card::TaskDate)).then_some((2026, 11)) }, bubble: None,
@@ -4389,7 +4411,7 @@ mod tests {
             renderer.glass = false;
             let mut sheet = Vec::new();
             for (items, counts, typed) in &frames {
-                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), time: "02:05", date: "T5, 29/10", battery: Some(Battery { percent: 76, charging: false, saver: false }),
+                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), goal: target(Mode::Expanded, false), time: "02:05", date: "T5, 29/10", battery: Some(Battery { percent: 76, charging: false, saver: false }),
                     banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Todo,
                     morph: None, todos: items, notes: &[], weather: &weather::State::default(), page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                     list: ListView { counts: *counts, remind_before: 15, now, draft: typed, editing: !typed.is_empty(), edit_item: None, caret: true, scroll: 0, note_pos: 0.0 },
@@ -4456,7 +4478,7 @@ mod tests {
             ];
             let n = frames.len() as i32;
             for (mode, music, page, st, typed, unit) in &frames {
-                let view = View { mode: *mode, size: target(*mode, *music), time: "02:05", date: "T5, 29/10", battery: Some(Battery { percent: 76, charging: false, saver: false }),
+                let view = View { mode: *mode, size: target(*mode, *music), goal: target(*mode, *music), time: "02:05", date: "T5, 29/10", battery: Some(Battery { percent: 76, charging: false, saver: false }),
                     banner: None, music: music.then_some(&track), live: *music, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: *page,
                     morph: None, todos: &[], notes: &[], weather: st, page_age: 9.0, chart_age: 9.0, unit: *unit, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                     list: ListView { counts: (0, 0), remind_before: 15, now: 202610290205, draft: typed, editing: !typed.is_empty(), edit_item: None, caret: true, scroll: 0, note_pos: 0.0 },
@@ -4605,7 +4627,8 @@ mod tests {
             let failed = Toast { title: "Cargo thất bại".into(), icon: Some(ICON_FAILED), ..built.clone() };
             let banners = [(&note, 1), (&device, 0), (&charging, 0), (&approve, 3), (&downloading, 0), (&downloaded, 0), (&deleting, 0), (&moving, 0), (&copying, 0), (&plus, 0), (&built, 0), (&failed, 0)];
             for (toast, lines) in banners {
-            let view = View { mode: Mode::Alert, size: if toast.choices.is_empty() { notch::alert_size(lines) } else { notch::alert_size_choice(lines) }, time: "20:49", date: "T2, 26/10", battery: Some(Battery { percent: 76, charging: true, saver: false }),
+            let size = if toast.choices.is_empty() { notch::alert_size(lines) } else { notch::alert_size_choice(lines) };
+            let view = View { mode: Mode::Alert, size, goal: size, time: "20:49", date: "T2, 26/10", battery: Some(Battery { percent: 76, charging: true, saver: false }),
                 banner: Some(toast), music: None, live: false, robot: None, phase: 0.0, banner_age: 3.0, lyrics: false, hovered: None, page: Page::Music,
                 morph: None, todos: &[], notes: &[], weather: &weather::State::default(), page_age: 0.0, chart_age: 0.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                 list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -4643,7 +4666,7 @@ mod tests {
             renderer.glass = false;
             let mut sheet = Vec::new();
             for (i, t) in [0.0f32, 1.5, 3.0, 4.5].into_iter().enumerate() {
-                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), time: "23:16", date: "T5, 29/10",
+                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), goal: target(Mode::Expanded, false), time: "23:16", date: "T5, 29/10",
                     battery: Some(Battery { percent: 70, charging: true, saver: false }), banner: None, music: Some(&track), live: true, robot: None,
                     phase: t, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Music, morph: None, todos: &[], notes: &[], weather: &weather::State::default(), page_age: 0.0, chart_age: 0.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                     list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -4686,7 +4709,7 @@ mod tests {
             for (name, mode, page, lyrics) in cases {
                 let mut size = target(mode, true);
                 if lyrics { size[0] += LYRICS_EXTRA_W; }
-                let view = |phase: f32| View { mode, size, time: "23:16", date: "T5, 29/10",
+                let view = |phase: f32| View { mode, size, goal: size, time: "23:16", date: "T5, 29/10",
                     battery: Some(Battery { percent: 70, charging: true, saver: false }), banner: None, music: Some(&track), live: true, robot: None,
                     phase, banner_age: 0.0, lyrics, hovered: None, page, morph: None, todos: &[], notes: &[], weather: &wx, page_age: 5.0, chart_age: 5.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                     list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -4846,6 +4869,88 @@ mod tests {
     }
 
     #[test]
+    fn while_moving_the_window_only_grows_and_at_rest_it_is_tight_again() {
+        let (pill, panel, between) = ((300, 0, 500, 40), (150, 0, 650, 207), (250, 0, 550, 90));
+        let opening = motion_region(true, pill, pill, Some(panel));
+        assert_eq!(opening, panel, "the first frame already has room for the end of the motion");
+        assert_eq!(motion_region(true, opening, between, Some(panel)), opening);
+        assert_eq!(motion_region(true, opening, between, Some(pill)), opening, "turning back midway does not shrink it");
+        assert_eq!(motion_region(true, pill, pill, None), pill);
+        assert_eq!(motion_region(true, (0, 0, 0, 0), pill, None), pill, "nothing held yet");
+        assert_eq!(motion_region(false, opening, pill, Some(panel)), pill, "at rest it hugs the notch");
+    }
+
+    fn motions_place_the_window_only_at_their_start_and_end(style: notch::Style, scale: f32) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let (w, h) = ((notch::MAX_W * scale) as i32, (notch::MAX_H * scale) as i32);
+            let (wx, health, focus) = (weather::State::default(), Health::default(), Focus::default());
+            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!("Motion"), WS_POPUP, 0, 0, w, h, None, None, None, None).unwrap();
+            let mut r = Renderer::new().unwrap();
+            r.glass = false;
+            r.style = style;
+            let mut n = notch::Notch::new(false);
+            let draw = |r: &mut Renderer, n: &notch::Notch| {
+                let bubble = (!n.bubble_gone()).then(|| Bubble { kind: BubbleKind::Focus, t: n.bubble(), size: n.bubble_size(), age: 9.0 });
+                let v = View { mode: n.mode, size: n.size(), goal: n.goal(), time: "14:00", date: "T5, 05/11",
+                    battery: None, banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 9.0, lyrics: false, hovered: None, page: Page::Todo,
+                    morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble,
+                    list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
+                    focus: &focus, health: HealthView { h: &health, now: 0, minute_of_day: 0, settings: None } };
+                r.present(hwnd, 0, 0, w, h, scale, &v).unwrap();
+                (r.placed, r.shift)
+            };
+            let run = |r: &mut Renderer, n: &mut notch::Notch, what: &str| {
+                let mut seen = vec![draw(r, n)];
+                loop {
+                    let moving = n.step(1.0 / 60.0);
+                    r.set_moving(moving);
+                    let at = draw(r, n);
+                    if *seen.last().unwrap() != at {
+                        seen.push(at);
+                    }
+                    if !moving {
+                        break;
+                    }
+                    assert!(seen.len() <= 2, "{style:?} {what}: placed again while moving: {seen:?}");
+                }
+                let tight = draw(r, n);
+                assert_eq!(*seen.last().unwrap(), tight, "{style:?} {what}: tight as soon as it settles");
+                assert!(seen.len() <= 3, "{style:?} {what}: {seen:?}");
+                tight.0
+            };
+            let pill = run(&mut r, &mut n, "growing into the pill");
+            n.on_enter();
+            n.on_dwell(true);
+            let panel = run(&mut r, &mut n, "opening");
+            assert!(panel.2 > pill.2 && panel.3 > pill.3);
+            n.on_leave();
+            assert_eq!(run(&mut r, &mut n, "closing"), pill);
+            n.on_alert(2);
+            run(&mut r, &mut n, "a banner");
+            n.on_alert_end();
+            run(&mut r, &mut n, "the banner leaving");
+            n.set_bubble(true);
+            let beside = run(&mut r, &mut n, "the bubble coming out");
+            assert!(beside.2 > pill.2);
+            n.set_bubble(false);
+            assert_eq!(run(&mut r, &mut n, "the bubble going in"), pill);
+            drop(r);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_window_with_ears_is_placed_once_when_a_motion_starts_and_once_when_it_ends() {
+        motions_place_the_window_only_at_their_start_and_end(notch::Style::Ears, 1.0);
+    }
+
+    #[test]
+    fn the_pill_window_is_placed_once_when_a_motion_starts_and_once_when_it_ends() {
+        motions_place_the_window_only_at_their_start_and_end(notch::Style::Pill, 1.5);
+    }
+
+    #[test]
     fn reset_placement_clears_cached_window_state() {
         let mut renderer = Renderer::new().unwrap();
         renderer.placed = (100, 0, 800, 40);
@@ -4957,7 +5062,7 @@ mod tests {
                 }
                 let eyes = |face, gaze: (f32, f32)| Some(Eyes { face, alpha: 1.0, gaze, curious: 0.0, open: 1.0, time: 0.4 });
                 let robot = match name { "robot" => eyes(Face::Normal, (0.5, 0.9)), "robot-happy" => eyes(Face::Happy, (0.0, 0.0)), _ => None };
-                let view = View { mode, size, time, date, battery, banner: None, music, live, robot, phase: 1.3, banner_age: 0.0, lyrics, hovered: nav.then_some(Button::GoPage(Page::Todo)), page,
+                let view = View { mode, size, goal: size, time, date, battery, banner: None, music, live, robot, phase: 1.3, banner_age: 0.0, lyrics, hovered: nav.then_some(Button::GoPage(Page::Todo)), page,
                     morph: None, todos: &[], notes: &[], weather: wx, page_age: std::env::var("PUW_PREVIEW_AGE").ok().and_then(|s| s.parse().ok()).unwrap_or(9.0), chart_age: std::env::var("PUW_PREVIEW_AGE").ok().and_then(|s| s.parse().ok()).unwrap_or(9.0), unit: weather::Unit::C, cal: crate::calendar::CalView { year: 2026, month: 11, sel: 7, today: (2026, 11, 7), zone: name.starts_with("page-calendar").then_some(7.0), lunar_on: name == "page-calendar-lunar" }, task: TaskView { tasks: (name == "page-task").then_some(&tasks), now: 202611071000, sel: None, pick: None }, bubble: (name == "pill-focus").then_some(Bubble { kind: BubbleKind::Focus, t: 1.0, size: 1.0, age: 9.0 }), sun_view: matches!(name, "page-weather-sun" | "page-weather-night"),
                     list: ListView { counts: (0, 0), remind_before: 15, now: 202610290205, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
                     focus: if name.ends_with("-focus") { &running_focus } else { &Focus::default() }, health: HealthView { h: &health, now: 1_000_000, minute_of_day: 840, settings: None } };
@@ -5056,7 +5161,7 @@ mod tests {
                 for (name, style, mode, music, page, tab, banner) in extra {
                     let live = music.is_some();
                     let size = match banner { Some(t) if t.choices.is_empty() => { let mut size = notch::alert_size(if t.icon.is_some() { 0 } else { 1 }); size[1] += notch::ROW_H * t.rows.len() as f32; size } Some(t) => notch::alert_size_choice(if t.body.chars().count() > 60 { 2 } else { 1 }), None if mode == Mode::Expanded => { let [w, h] = panel_size(page); [w, h, target(mode, live)[2]] } None => target(mode, live) };
-                    let view = View { mode, size, time: "20:50", date: en_date("T2, 26/10"), battery: charging(76), banner, music, live, robot: None, phase: 1.3, banner_age: 9.0, lyrics: false, hovered: None, page,
+                    let view = View { mode, size, goal: size, time: "20:50", date: en_date("T2, 26/10"), battery: charging(76), banner, music, live, robot: None, phase: 1.3, banner_age: 9.0, lyrics: false, hovered: None, page,
                         morph: None, todos: if page == Page::Todo { &tasks } else { &[] }, notes: if page == Page::Notify { &notes } else { &[] }, weather: &none, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(),
                         bubble: match name { "bubble-water" => Some(Bubble { kind: BubbleKind::Drink, t: 1.0, size: 1.0, age: 9.0 }), "bubble-standup" => Some(Bubble { kind: BubbleKind::Stand, t: 1.0, size: 1.0, age: 9.0 }), _ => None },
                         list: ListView { counts: if page == Page::Todo { (3, 1) } else { (0, 0) }, remind_before: 15, now: crate::todo::stamp(20261029, 2, 5), draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -5099,7 +5204,7 @@ mod tests {
             let (wx, health) = (weather::State::default(), Health::default());
             let [pw, ph] = panel_size(Page::Calendar);
             for (name, style) in [("liquid-ears", notch::Style::Ears), ("liquid-pill", notch::Style::Pill)] {
-                let view = View { mode: Mode::Expanded, size: [pw, ph, target(Mode::Expanded, false)[2]], time: "04:21", date: if english { "Sat, 7/11" } else { "T7, 7/11" },
+                let view = View { mode: Mode::Expanded, size: [pw, ph, target(Mode::Expanded, false)[2]], goal: [pw, ph, target(Mode::Expanded, false)[2]], time: "04:21", date: if english { "Sat, 7/11" } else { "T7, 7/11" },
                     battery: Some(Battery { percent: 78, charging: true, saver: false }), banner: None, music: None, live: false, robot: None, phase: 1.3, banner_age: 0.0, lyrics: false, hovered: None,
                     page: Page::Calendar, morph: None, todos: &[], notes: &[], weather: &wx, page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false,
                     cal: crate::calendar::CalView { year: 2026, month: 11, sel: 7, today: (2026, 11, 7), zone: Some(7.0), lunar_on: false }, task: Default::default(), bubble: None,
@@ -5143,7 +5248,7 @@ mod tests {
             renderer.glass = false;
             let mut sheet = Vec::new();
             for (percent, charging, saver) in states {
-                let view = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), time: "16:00", date: "", battery: Some(Battery { percent, charging, saver }),
+                let view = View { mode: Mode::Collapsed, size: target(Mode::Collapsed, false), goal: target(Mode::Collapsed, false), time: "16:00", date: "", battery: Some(Battery { percent, charging, saver }),
                     banner: None, music: None, live: false, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Music,
                     morph: None, todos: &[], notes: &[], weather: &weather::State::default(), page_age: 0.0, chart_age: 0.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
                     list: ListView { counts: (0, 0), remind_before: 15, now: 0, draft: "", editing: false, edit_item: None, caret: false, scroll: 0, note_pos: 0.0 },
@@ -5176,7 +5281,7 @@ mod tests {
                 note("Zalo", "Anh Minh", "Tối nay 8h họp nhóm nhé", 202610291402),
                 note("DolbySettings", "Headphones (UGREEN HiTune Max5c)", "", 202610290207),
                 note("Outlook", "Lịch họp tuần", "Phòng 3, 9:00 thứ Hai", 202610281730)];
-            let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), time: "16:00", date: "T5, 29/10",
+            let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), goal: target(Mode::Expanded, false), time: "16:00", date: "T5, 29/10",
                 battery: Some(Battery { percent: 79, charging: true, saver: false }), banner: None, music: None, live: false, robot: None,
                 phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Notify, morph: None, todos: &[], notes: &notes,
                 weather: &weather::State::default(), page_age: 0.0, chart_age: 0.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
@@ -5209,7 +5314,7 @@ mod tests {
             let track = Track { title: "Bản nhạc đang phát".into(), artist: "YouTube / foobar2000".into(),
                 duration_ms: 210_000, playing: true, can_toggle: true, can_next: true,
                 can_previous: true, can_seek: true, ..Default::default() };
-            let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), time: "23:16",
+            let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), goal: target(Mode::Expanded, false), time: "23:16",
                 date: "T7, 24/10", battery: Some(Battery { percent: 70, charging: true, saver: false }),
                 banner: None, music: Some(&track), live: true, robot: None, phase: 0.0, banner_age: 0.0, lyrics: false, hovered: Some(Button::PlayPause), page: Page::Music,
                 morph: None, todos: &[], notes: &[], weather: &weather::State::default(), page_age: 0.0, chart_age: 0.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
@@ -5447,7 +5552,7 @@ mod tests {
                 } else {
                     None
                 };
-                let view = View { mode, size: notch.size(), time: "09:41", date, battery: Some(Battery { percent: 82, charging, saver: false }),
+                let view = View { mode, size: notch.size(), goal: notch.size(), time: "09:41", date, battery: Some(Battery { percent: 82, charging, saver: false }),
                     banner: if mode == Mode::Alert { banner.as_ref() } else { None }, music: live.then_some(&track), live: notch.live, robot: eyes, phase: now,
                     banner_age: now - banner_at, lyrics: lyrics && page == Page::Music,
                     hovered: (mode == Mode::Expanded && (6.9..17.9).contains(&now)).then_some(Button::PageNext), page, morph,

@@ -1,7 +1,7 @@
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
     HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -96,9 +96,14 @@ pub struct Monitor {
     pub rect: RECT,
     pub dpi: u32,
     pub primary: bool,
+    pub refresh_hz: Option<f32>,
 }
 
 impl Monitor {
+    pub fn refresh_period_s(&self) -> Option<f32> {
+        self.refresh_hz.map(|hz| 1.0 / hz)
+    }
+
     pub fn width(&self) -> i32 {
         self.rect.right - self.rect.left
     }
@@ -339,6 +344,15 @@ struct ConfiguredTarget {
     device: String,
     friendly: String,
     path: String,
+    refresh_hz: Option<f32>,
+}
+
+fn refresh_hz([num, den]: [u32; 2]) -> Option<f32> {
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let hz = (num as f64 / den as f64) as f32;
+    (24.0..=1000.0).contains(&hz).then_some(hz)
 }
 
 const TOPOLOGY_RACE_TRIES: usize = 3;
@@ -369,7 +383,7 @@ fn configured_targets() -> Vec<ConfiguredTarget> {
         .filter_map(|path| {
             let source = ccd::source_name(&path.source)?;
             let target = ccd::target_name(&path.target)?;
-            Some(ConfiguredTarget { device: wide_text(&source.gdi_device_name), friendly: wide_text(&target.friendly_name), path: wide_text(&target.device_path) })
+            Some(ConfiguredTarget { device: wide_text(&source.gdi_device_name), friendly: wide_text(&target.friendly_name), path: wide_text(&target.device_path), refresh_hz: refresh_hz(path.target.refresh_rate) })
         })
         .collect()
 }
@@ -408,7 +422,7 @@ fn read_monitor(handle: HMONITOR, targets: &[ConfiguredTarget]) -> Option<Monito
         .or_else(|| targets.iter().find(|t| t.device.eq_ignore_ascii_case(&device)));
     let name = pick_name(target.map(|t| t.friendly.as_str()), &description, &device);
     let id = if interface.is_empty() { target.map_or_else(String::new, |t| t.path.clone()) } else { interface };
-    Some(Monitor { id, device, name, rect: info.monitorInfo.rcMonitor, dpi, primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 })
+    Some(Monitor { id, device, name, rect: info.monitorInfo.rcMonitor, dpi, primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0, refresh_hz: target.and_then(|t| t.refresh_hz) })
 }
 
 unsafe extern "system" fn collect_handle(handle: HMONITOR, _: HDC, _: *mut RECT, handles: LPARAM) -> BOOL {
@@ -437,9 +451,14 @@ pub fn under_cursor(monitors: &[Monitor]) -> Option<&Monitor> {
     monitors.iter().find(|m| m.rect == rect)
 }
 
+pub fn under_window(monitors: &[Monitor], hwnd: HWND) -> Option<&Monitor> {
+    let rect = handle_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
+    monitors.iter().find(|m| m.rect == rect)
+}
+
 pub fn primary_fallback() -> Monitor {
     let handle = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    read_monitor(handle, &[]).unwrap_or_else(|| Monitor { id: String::new(), device: String::new(), name: String::new(), rect: RECT::default(), dpi: BASE_DPI, primary: true })
+    read_monitor(handle, &[]).unwrap_or_else(|| Monitor { id: String::new(), device: String::new(), name: String::new(), rect: RECT::default(), dpi: BASE_DPI, primary: true, refresh_hz: None })
 }
 
 #[cfg(test)]
@@ -454,11 +473,11 @@ mod tests {
     }
 
     fn main_monitor() -> Monitor {
-        Monitor { id: MAIN_ID.into(), device: r"\\.\DISPLAY1".into(), name: "AW3225QF".into(), rect: rect(0, 0, 3840, 2160), dpi: 144, primary: true }
+        Monitor { id: MAIN_ID.into(), device: r"\\.\DISPLAY1".into(), name: "AW3225QF".into(), rect: rect(0, 0, 3840, 2160), dpi: 144, primary: true, refresh_hz: Some(240.0) }
     }
 
     fn left_monitor() -> Monitor {
-        Monitor { id: LEFT_ID.into(), device: r"\\.\DISPLAY5".into(), name: "XF273U W2".into(), rect: rect(-2560, 313, 0, 1753), dpi: 96, primary: false }
+        Monitor { id: LEFT_ID.into(), device: r"\\.\DISPLAY5".into(), name: "XF273U W2".into(), rect: rect(-2560, 313, 0, 1753), dpi: 96, primary: false, refresh_hz: None }
     }
 
     fn selected(ids: &[&str]) -> Choice {
@@ -657,6 +676,18 @@ mod tests {
     }
 
     #[test]
+    fn the_refresh_rate_is_read_only_when_it_is_a_real_one() {
+        assert_eq!(refresh_hz([240, 1]), Some(240.0));
+        assert!(refresh_hz([239_760, 1000]).is_some_and(|hz| (hz - 239.76).abs() < 1e-3));
+        assert_eq!((refresh_hz([24, 1]), refresh_hz([1000, 1])), (Some(24.0), Some(1000.0)));
+        for unusable in [[0, 1], [60, 0], [0, 0], [23, 1], [1001, 1]] {
+            assert_eq!(refresh_hz(unusable), None, "{unusable:?}");
+        }
+        assert_eq!(main_monitor().refresh_period_s(), Some(1.0 / 240.0));
+        assert_eq!(left_monitor().refresh_period_s(), None);
+    }
+
+    #[test]
     fn display_config_structs_have_the_sizes_windows_expects() {
         assert_eq!(size_of::<ccd::PathSourceInfo>(), 20);
         assert_eq!(size_of::<ccd::PathTargetInfo>(), 48);
@@ -677,6 +708,7 @@ mod tests {
             println!("{} | {} | {} | {}% | {:?}", m.label(), m.device, m.id, m.scale_percent(), m.rect);
             assert!(!m.id.is_empty() && !m.id.starts_with(r"\\.\"), "{m:?}");
             assert!(m.width() > 0 && m.height() > 0 && m.dpi > 0, "{m:?}");
+            assert!(m.refresh_hz.is_none_or(|hz| (24.0..=1000.0).contains(&hz)), "{m:?}");
         }
         assert!(monitors[0].primary);
         assert_eq!(primary_fallback().rect, monitors[0].rect);

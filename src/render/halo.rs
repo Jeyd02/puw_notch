@@ -230,7 +230,7 @@ impl Renderer {
     }
 }
 
-const HALO_FRAME_MS: u32 = 50;
+const HALO_FRAME_MS: u32 = 16;
 
 fn on_device(m: &Matrix3x2, (x, y): (f32, f32)) -> (f32, f32) {
     (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)

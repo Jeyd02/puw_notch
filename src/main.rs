@@ -95,7 +95,7 @@ fn trim_due(still: u32, after: u32) -> bool {
 const FRAME_STALL_MS: u32 = 50;
 const TIMED_FRAME_MS: u32 = 16;
 const MAX_WAITABLES: usize = 63;
-const LIQUID_FAST_MS: u32 = 16;
+const LIQUID_FAST_MS: u32 = 8;
 const LIQUID_IDLE_MS: u32 = 250;
 const LIQUID_BURST: Duration = Duration::from_millis(300);
 
@@ -234,7 +234,6 @@ struct App {
     todo: todo::Todo,
     tasks: task::Tasks,
     task_alert: Option<task_alert::Alert>,
-    task_alert_drawn: Instant,
     settings_win: Option<settings_win::SettingsWin>,
     task_pending: Vec<usize>,
     task_minute: u64,
@@ -435,7 +434,27 @@ impl App {
         }
     }
 
+    fn mark_dirty(&mut self, at: usize) {
+        let w = &mut self.windows[at];
+        w.dirty |= !w.animating;
+    }
+
+    fn flush_dirty(&mut self) {
+        for at in 0..self.windows.len() {
+            if self.windows[at].dirty && !self.windows[at].animating {
+                self.redraw(at);
+            }
+        }
+        if let Some(alert) = self.task_alert.as_mut().filter(|a| a.dirty && !a.animating()) {
+            alert.draw(&self.tasks, system::now_stamp());
+        }
+        if let Some(win) = self.settings_win.as_mut().filter(|win| win.dirty && !win.animating) {
+            win.draw();
+        }
+    }
+
     fn redraw(&mut self, at: usize) {
+        self.windows[at].dirty = false;
         self.sync_page_work();
         if self.windows[at].is_gone() { return; }
         let want = self.bubble_wanted();
@@ -456,6 +475,7 @@ impl App {
         let view = View {
             mode: w.notch.mode,
             size: w.notch.size(),
+            goal: w.notch.goal(),
             time: &self.time,
             date: &self.date,
             battery: self.battery,
@@ -510,8 +530,9 @@ impl App {
 
     fn wait_mode(&self) -> WaitMode {
         let now = Instant::now();
-        let alert = self.task_alert.as_ref().is_some_and(|a| a.animating()).then_some(Want::After(TIMED_FRAME_MS));
-        wait_for(self.windows.iter().map(|w| w.want(now)).chain(alert))
+        let alert = self.task_alert.as_ref().map(|a| a.want(now));
+        let settings = self.settings_win.as_ref().map(|win| win.want());
+        wait_for(self.windows.iter().map(|w| w.want(now)).chain(alert).chain(settings))
     }
 
     fn on_wait_ready(&mut self, signaled: Option<HANDLE>) {
@@ -521,11 +542,11 @@ impl App {
                 self.step_window(at, now);
             }
         }
-        if let Some(alert) = self.task_alert.as_mut().filter(|a| a.animating()) {
-            if self.task_alert_drawn.elapsed().as_millis() + 1 >= TIMED_FRAME_MS as u128 {
-                self.task_alert_drawn = Instant::now();
-                alert.draw(&self.tasks, system::now_stamp());
-            }
+        if let Some(alert) = self.task_alert.as_mut().filter(|a| a.is_due(now, signaled)) {
+            alert.draw(&self.tasks, system::now_stamp());
+        }
+        if let Some(win) = self.settings_win.as_mut().filter(|win| win.is_due(now, signaled)) {
+            win.step(monitor::under_window(&self.monitors, win.hwnd).and_then(|m| m.refresh_period_s()));
         }
     }
 
@@ -630,11 +651,11 @@ impl App {
 
     fn frame(&mut self, at: usize) {
         let now = Instant::now();
-        let period = refresh_period_s();
         let want = self.bubble_wanted();
         let playing = self.track.as_ref().is_some_and(|t| t.playing);
         let w = &mut self.windows[at];
-        let gap = (now - w.last_frame).as_secs_f32();
+        let period = w.refresh_period;
+        let gap = if std::mem::take(&mut w.fresh_motion) { first_gap(period) } else { (now - w.last_frame).as_secs_f32() };
         let dt = pace_dt(gap, period);
         w.last_frame = now;
         let limit = 0.08;
@@ -692,10 +713,6 @@ impl App {
         w.animating = false;
         w.rested = 0;
         w.renderer.release_unseen(render::visible_page(w.notch.mode, w.hidden, w.page));
-        if w.notch.is_settled_rest() {
-            w.rested = TRIM_TICKS;
-            self.trim_memory(at);
-        }
     }
 
     fn settle_banner(&mut self, at: usize) {
@@ -942,13 +959,12 @@ impl App {
 
     fn handle_alert(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let alert = self.task_alert.as_mut()?;
-        let now = system::now_stamp();
         match msg {
             WM_MOUSEMOVE => {
                 let hit = alert.hit((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
                 if hit != alert.hovered {
                     alert.hovered = hit;
-                    alert.draw(&self.tasks, now);
+                    alert.dirty = true;
                 }
             }
             WM_LBUTTONUP => {
@@ -1430,7 +1446,7 @@ impl App {
         if let Some(drag) = &mut w.seek_drag {
             drag.update(w.win.2 as f32 / 2.0, w.scale, x, wide);
         }
-        self.redraw(at);
+        self.mark_dirty(at);
     }
 
     fn click(&mut self, at: usize, x: f32, y: f32) {
@@ -2223,7 +2239,7 @@ impl App {
         if let Some(win) = &mut self.settings_win {
             win.menu_open &= action == settings_win::Action::LangMenu;
             win.model = model;
-            win.draw();
+            win.mark_dirty();
         }
     }
 
@@ -2253,21 +2269,17 @@ impl App {
                         if let Some(w) = &mut self.settings_win {
                             w.hovered = Some(hov);
                             w.model = model;
-                            w.draw();
+                            w.mark_dirty();
                         }
                     }
                 } else {
-                    let hit = win.hit(x, y);
-                    if hit != win.hovered {
-                        win.hovered = hit;
-                        win.draw();
-                    }
+                    win.point_at(x, y);
                 }
             }
             WM_MOUSELEAVE => {
                 if win.dragging_slider.is_none() {
                     win.left();
-                    win.draw();
+                    win.mark_dirty();
                 }
             }
             WM_MOUSEWHEEL => {
@@ -2277,10 +2289,8 @@ impl App {
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(win.hwnd, &mut local);
                 }
-                win.hovered = win.hit(local.x as f32, local.y as f32);
-                win.draw();
+                win.point_at(local.x as f32, local.y as f32);
             }
-            WM_TIMER if win.is_timer(wp.0) => win.draw(),
             WM_LBUTTONDOWN => {
                 let (x, y) = point(lp);
                 if let Some((kind, v)) = win.slider_hit(x, y) {
@@ -2291,7 +2301,7 @@ impl App {
                     if let Some(w) = &mut self.settings_win {
                         w.hovered = Some(hov);
                         w.model = model;
-                        w.draw();
+                        w.mark_dirty();
                     }
                 }
             }
@@ -2307,7 +2317,7 @@ impl App {
                     if let Some(w) = &mut self.settings_win {
                         w.model = model;
                         w.hovered = w.hit(x, y);
-                        w.draw();
+                        w.mark_dirty();
                     }
                 } else if let Some(action) = win.hit(x, y) {
                     if !matches!(action, settings_win::Action::GlassTint(_) | settings_win::Action::GlassBlur(_)) {
@@ -2315,7 +2325,7 @@ impl App {
                     }
                 } else if win.menu_open {
                     win.menu_open = false;
-                    win.draw();
+                    win.mark_dirty();
                 }
             }
             WM_CAPTURECHANGED => {
@@ -2325,7 +2335,7 @@ impl App {
             }
             WM_KEYDOWN if wp.0 == 0x1B && win.menu_open => {
                 win.menu_open = false;
-                win.draw();
+                win.mark_dirty();
             }
             WM_KEYDOWN if wp.0 == 0x1B => self.settings_win = None,
             WM_CLOSE => self.settings_win = None,
@@ -2593,7 +2603,7 @@ impl App {
                 }
                 T_CARET => {
                     self.caret = !self.caret;
-                    self.redraw(at);
+                    self.mark_dirty(at);
                 }
                 _ => return None,
             },
@@ -2621,7 +2631,7 @@ impl App {
                     let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px();
                     self.hit(at, x, y)
                 } else { None };
-                if hover != self.windows[at].hovered_button { self.windows[at].hovered_button = hover; self.redraw(at); }
+                if hover != self.windows[at].hovered_button { self.windows[at].hovered_button = hover; self.mark_dirty(at); }
                 if self.windows[at].notch.mode == Mode::Expanded {
                     let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px());
                     if self.nav_always {
@@ -2636,7 +2646,7 @@ impl App {
                     let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32 - self.windows[at].top_px());
                     self.windows[at].over_banner_close(x, y)
                 };
-                if hot != self.windows[at].renderer.close_hot { self.windows[at].renderer.close_hot = hot; self.redraw(at); }
+                if hot != self.windows[at].renderer.close_hot { self.windows[at].renderer.close_hot = hot; self.mark_dirty(at); }
             }
             WM_SETCURSOR if self.banner_target(at).is_some() || self.asks_here(at) => {
                 unsafe { let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok()); }
@@ -2653,7 +2663,7 @@ impl App {
                     return Some(LRESULT(0));
                 }
                 self.windows[at].hovered_button = None;
-                if std::mem::take(&mut self.windows[at].renderer.close_hot) { self.redraw(at); }
+                if std::mem::take(&mut self.windows[at].renderer.close_hot) { self.mark_dirty(at); }
                 self.windows[at].tracking = false;
                 self.windows[at].hover_in = false;
                 self.resume_banner();
@@ -3463,7 +3473,11 @@ fn refresh_period_s() -> Option<f32> {
         return None;
     }
     let p = den as f32 / num as f32;
-    (1.0 / 360.0..=1.0 / 24.0).contains(&p).then_some(p)
+    (1.0 / 1000.0..=1.0 / 24.0).contains(&p).then_some(p)
+}
+
+fn first_gap(period: Option<f32>) -> f32 {
+    period.unwrap_or(1.0 / 60.0).min(0.05)
 }
 
 fn pace_dt(gap: f32, period: Option<f32>) -> f32 {
@@ -3621,7 +3635,6 @@ fn run() -> windows::core::Result<()> {
             todo: todo::Todo::load(system::now_stamp()),
             tasks: task::Tasks::load(system::now_stamp()),
             task_alert: None,
-            task_alert_drawn: Instant::now(),
             settings_win: None,
             task_pending: Vec::new(),
             task_minute: 0,
@@ -3675,6 +3688,7 @@ fn run() -> windows::core::Result<()> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            APP.with(|a| if let Some(app) = a.borrow_mut().as_mut() { app.flush_dirty(); });
             let mode = APP.with(|a| a.borrow().as_ref().map_or(WaitMode::Idle, App::wait_mode));
             let ready = match mode {
                 WaitMode::Idle => message_wait(&[], INFINITE),
@@ -3701,8 +3715,9 @@ mod tests {
         assert!(super::trim_due(super::PAGE_TRIM_TICKS, super::PAGE_TRIM_TICKS), "a page still for 2 s is trimmed");
         assert!(!super::trim_due(super::PAGE_TRIM_TICKS + 1, super::PAGE_TRIM_TICKS), "only once");
         assert!(super::trim_due(super::RETRIM_TICKS, super::PAGE_TRIM_TICKS), "and again after a minute");
-        assert!(!super::trim_due(super::TRIM_TICKS + 1, super::TRIM_TICKS), "back at rest the trim is done at once, so the count starts past it");
-        assert!(super::trim_due(super::TRIM_TICKS, super::TRIM_TICKS));
+        assert!(!super::trim_due(super::TRIM_TICKS + 1, super::TRIM_TICKS), "only once after coming to rest");
+        assert!(super::trim_due(super::TRIM_TICKS, super::TRIM_TICKS), "a notch at rest for 5 s is trimmed");
+        assert!((0..super::TRIM_TICKS).all(|still| !super::trim_due(still, super::TRIM_TICKS)), "opened again sooner, it keeps its memory");
     }
 
     #[test]
@@ -3721,6 +3736,16 @@ mod tests {
         assert!((super::pace_dt(0.034, Some(p)) - 2.0 * p).abs() < 1e-6);
         assert!((super::pace_dt(0.004, Some(p)) - 0.004).abs() < 1e-6);
     }
+
+    #[test]
+    fn the_first_frame_of_a_motion_moves_by_one_whole_refresh() {
+        for hz in [60.0, 240.0, 480.0] {
+            let p = Some(1.0 / hz);
+            assert_eq!(super::pace_dt(super::first_gap(p), p), 1.0 / hz);
+        }
+        assert_eq!(super::first_gap(None), 1.0 / 60.0);
+    }
+
     #[test]
     fn motion_probe_summarizes_frames_and_resets() {
         let mut probe = super::MotionProbe::default();
@@ -4330,6 +4355,34 @@ mod tests {
                 assert!(w.place(&on, notch::HudSize::ExtraLarge, false), "another size counts as a move");
                 assert_eq!((w.dpi_scale, w.scale, w.win.2), (1.5, 2.25, 1845));
                 assert!(!w.place(&on, notch::HudSize::ExtraLarge, false), "the same size does not");
+                APP.with(|app| {
+                    let _busy = app.borrow_mut();
+                    drop(w);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_window_keeps_the_refresh_of_its_monitor_and_marks_where_a_motion_begins() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            with_notch_class(|| {
+                let look = Look::of(&system::Settings::default());
+                let fast = monitor::Monitor { refresh_hz: Some(240.0), ..test_monitor("fast", 0, 96) };
+                let mut w = NotchWin::open(&fast, &look, false, notch::HudSize::Normal).unwrap();
+                assert_eq!((w.refresh_period, w.animating, w.fresh_motion), (Some(1.0 / 240.0), false, false));
+                w.dirty = true;
+                w.start_motion();
+                assert_eq!((w.animating, w.fresh_motion, w.dirty), (true, true, false));
+                w.fresh_motion = false;
+                w.start_motion();
+                assert!(!w.fresh_motion, "a motion already running is not new");
+                w.last_frame = Instant::now();
+                assert!(matches!(w.want(w.last_frame), Want::After(1..=4)), "without a waitable it still keeps the pace of the screen");
+                assert!(w.is_due(w.last_frame + Duration::from_millis(5), None));
+                w.place(&monitor::Monitor { refresh_hz: Some(60.0), ..fast }, notch::HudSize::Normal, false);
+                assert_eq!(w.refresh_period, Some(1.0 / 60.0));
                 APP.with(|app| {
                     let _busy = app.borrow_mut();
                     drop(w);

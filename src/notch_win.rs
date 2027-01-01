@@ -17,6 +17,8 @@ pub const CLASS: PCWSTR = w!("PuwNotchWindow");
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const FRAME_LATE: Duration = Duration::from_millis(100);
 const FRAME_WITHOUT_WAITABLE: Duration = Duration::from_millis(15);
+const SHORTEST_FRAME_S: f32 = 0.002;
+const LONGEST_FRAME_S: f32 = 0.016;
 const ZONE_CHECK: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
@@ -52,6 +54,17 @@ pub enum Want {
     After(u32),
 }
 
+fn frame_without_waitable(period: Option<f32>) -> Duration {
+    period.map_or(FRAME_WITHOUT_WAITABLE, |p| Duration::from_secs_f32(p.clamp(SHORTEST_FRAME_S, LONGEST_FRAME_S)))
+}
+
+pub fn frame_due(waitable: Option<HANDLE>, signaled: Option<HANDLE>, waited: Duration, period: Option<f32>) -> bool {
+    match waitable {
+        None => waited >= frame_without_waitable(period),
+        Some(h) => signaled == Some(h) || unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 || waited >= FRAME_LATE,
+    }
+}
+
 pub struct NotchWin {
     pub monitor_id: String,
     pub hwnd: HWND,
@@ -65,6 +78,9 @@ pub struct NotchWin {
     pub tracking: bool,
     pub hover_in: bool,
     pub animating: bool,
+    pub fresh_motion: bool,
+    pub dirty: bool,
+    pub refresh_period: Option<f32>,
     pub last_frame: Instant,
     pub lyrics_open: bool,
     pub seek_drag: Option<SeekDrag>,
@@ -141,6 +157,9 @@ impl NotchWin {
             tracking: false,
             hover_in: false,
             animating: false,
+            fresh_motion: false,
+            dirty: false,
+            refresh_period: None,
             last_frame: now,
             lyrics_open: false,
             seek_drag: None,
@@ -187,6 +206,7 @@ impl NotchWin {
         self.renderer.reset_placement();
         (self.monitor, self.dpi_scale) = (on.rect, on.scale());
         (self.scale, self.win) = monitor::window_bounds_scaled(on.rect, on.dpi, hud_size.factor(), MAX_W, MAX_H);
+        self.refresh_period = on.refresh_period_s().or_else(crate::refresh_period_s);
         let moved = before != (self.monitor, self.scale);
         if moved {
             system::log(&format!("notch on {} {} at {},{} ({}%)", on.device, on.label(), on.rect.left, on.rect.top, on.scale_percent()));
@@ -245,7 +265,13 @@ impl NotchWin {
             return Want::Nothing;
         }
         if self.animating {
-            return Want::Frame(self.renderer.frame_waitable());
+            return match self.renderer.frame_waitable() {
+                None if self.refresh_period.is_some() => {
+                    let waited = now.saturating_duration_since(self.last_frame);
+                    Want::After(frame_without_waitable(self.refresh_period).saturating_sub(waited).as_millis() as u32)
+                }
+                waitable => Want::Frame(waitable),
+            };
         }
         self.halo_left_ms().into_iter().chain(self.liquid_left_ms(now)).min().map_or(Want::Nothing, Want::After)
     }
@@ -255,14 +281,15 @@ impl NotchWin {
         match self.want(now) {
             Want::Nothing => false,
             Want::After(ms) => ms == 0,
-            Want::Frame(None) => waited >= FRAME_WITHOUT_WAITABLE,
-            Want::Frame(Some(h)) => signaled == Some(h) || unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 || waited >= FRAME_LATE,
+            Want::Frame(waitable) => frame_due(waitable, signaled, waited, self.refresh_period),
         }
     }
 
     pub fn start_motion(&mut self) {
         if !self.is_gone() && !self.animating {
             self.animating = true;
+            self.fresh_motion = true;
+            self.dirty = false;
             self.last_frame = Instant::now();
         }
     }

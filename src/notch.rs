@@ -315,7 +315,7 @@ impl Notch {
         shown
     }
 
-    fn goal(&self) -> [f32; 3] {
+    pub fn goal(&self) -> [f32; 3] {
         if self.mode == Mode::Alert {
             let mut size = if self.alert_choice { alert_size_choice(self.alert_lines) } else { alert_size(self.alert_lines) };
             if self.alert_width > 0.0 {

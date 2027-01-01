@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::i18n::{fill, tr};
+use crate::notch_win::{frame_due, Want};
 use crate::task::{self, Status, Tasks};
 
 pub const LOCK: Duration = Duration::from_secs(1);
@@ -99,12 +100,25 @@ pub struct Alert {
     pub shown: Vec<usize>,
     pub opened: Instant,
     pub hovered: Option<Choice>,
+    pub dirty: bool,
+    appeared: bool,
     settled: bool,
+    drawn: Instant,
     size: (i32, i32),
     scale: f32,
 }
 
-use windows::Win32::Foundation::{HWND, RECT};
+fn next_frame(appeared: bool, settled: bool, age: Duration, waitable: Option<HANDLE>) -> Want {
+    if settled {
+        Want::Nothing
+    } else if appeared {
+        Want::After((LOCK.saturating_sub(age).as_secs_f32() * 1000.0).ceil() as u32)
+    } else {
+        Want::Frame(waitable)
+    }
+}
+
+use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SetForegroundWindow, ShowWindow, SW_SHOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP};
 
 fn blur_behind(hwnd: HWND) {
@@ -129,7 +143,7 @@ impl Alert {
             };
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-            Some(Alert { hwnd, renderer, shown, opened: Instant::now(), hovered: None, settled: false, size: (w, h), scale })
+            Some(Alert { hwnd, renderer, shown, opened: Instant::now(), hovered: None, dirty: false, appeared: false, settled: false, drawn: Instant::now(), size: (w, h), scale })
         }
     }
 
@@ -137,17 +151,36 @@ impl Alert {
         !self.settled
     }
 
+    pub fn frame_waitable(&self) -> Option<HANDLE> {
+        self.renderer.frame_waitable()
+    }
+
+    pub fn want(&self, now: Instant) -> Want {
+        next_frame(self.appeared, self.settled, now.saturating_duration_since(self.opened), self.frame_waitable())
+    }
+
+    pub fn is_due(&self, now: Instant, signaled: Option<HANDLE>) -> bool {
+        match self.want(now) {
+            Want::Nothing => false,
+            Want::After(ms) => ms == 0,
+            Want::Frame(waitable) => frame_due(waitable, signaled, now.saturating_duration_since(self.drawn), None),
+        }
+    }
+
     pub fn locked(&self) -> bool {
         !accepts_input(self.opened, Instant::now())
     }
 
     pub fn draw(&mut self, tasks: &Tasks, now: u64) {
+        self.drawn = Instant::now();
+        self.dirty = false;
         let rows = alert_rows(tasks, &self.shown, now);
         let appear = self.opened.elapsed().as_secs_f32() / APPEAR.as_secs_f32();
         let locked = self.locked();
         let view = crate::render::AlertView { rows: &rows, appear, hovered: self.hovered, locked };
         let _ = self.renderer.present_alert(self.hwnd, self.size.0, self.size.1, self.scale, &view);
-        self.settled = appear >= 1.0 && !locked;
+        self.appeared = appear >= 1.0;
+        self.settled = self.appeared && !locked;
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Choice> {
@@ -186,6 +219,16 @@ mod tests {
         let t = Instant::now();
         assert!(!accepts_input(t, t + Duration::from_millis(999)));
         assert!(accepts_input(t, t + Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn the_card_follows_the_screen_while_it_appears_then_sleeps_until_the_buttons_unlock() {
+        let screen = Some(HANDLE(8 as _));
+        assert_eq!(next_frame(false, false, Duration::from_millis(100), screen), Want::Frame(screen));
+        assert_eq!(next_frame(false, false, Duration::from_millis(400), None), Want::Frame(None), "a late card still draws its last frame");
+        assert_eq!(next_frame(true, false, Duration::from_millis(260), screen), Want::After(740));
+        assert_eq!(next_frame(true, false, LOCK, screen), Want::After(0));
+        assert_eq!(next_frame(true, true, LOCK, screen), Want::Nothing);
     }
 
     #[test]

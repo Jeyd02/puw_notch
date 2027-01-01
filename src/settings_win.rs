@@ -1,19 +1,20 @@
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DestroyWindow, KillTimer, SetForegroundWindow, SetTimer,
+    BringWindowToTop, CreateWindowExW, DestroyWindow, SetForegroundWindow,
     SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
     WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
 };
 
 use crate::i18n::{fill, tr, Lang};
 use crate::hooks::Hook;
-use crate::monitor;
+use crate::{anim, monitor};
 use crate::notch::{GlassStyle, HudSize, Style, Theme};
+use crate::notch_win::{frame_due, Want};
 use crate::render::{Page, Renderer, SettingsView, PAGES};
 
 pub const CLASS: PCWSTR = w!("PuwNotchSettings");
@@ -57,8 +58,8 @@ pub const ABOUT_LINE_H: f32 = 21.0;
 const WHEEL_STEP: f32 = 48.0;
 const FLIP: Duration = Duration::from_millis(250);
 const PANE: Duration = Duration::from_millis(300);
-const TIMER: usize = 1;
-const FRAME_MS: u32 = 16;
+const SCROLL_RATE: f32 = 18.0;
+const SCROLL_SNAP: f32 = 0.25;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rect {
@@ -632,6 +633,11 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+fn glide(scroll: f32, target: f32, dt: f32) -> f32 {
+    let next = anim::follow(scroll, target, dt, SCROLL_RATE);
+    if (target - next).abs() < SCROLL_SNAP { target } else { next }
+}
+
 pub struct SettingsWin {
     pub hwnd: HWND,
     renderer: Renderer,
@@ -641,12 +647,17 @@ pub struct SettingsWin {
     pub hovered: Option<Action>,
     pub model: Model,
     pub scroll: f32,
+    pub scroll_target: f32,
+    pub animating: bool,
+    pub dirty: bool,
+    fresh_motion: bool,
+    last_frame: Instant,
+    pointer: Option<(f32, f32)>,
     pub dragging_slider: Option<SliderKind>,
     pub menu_open: bool,
     pane_since: Instant,
     flips: Vec<(Action, Instant)>,
     tracking: bool,
-    timer: bool,
 }
 
 impl SettingsWin {
@@ -690,37 +701,106 @@ impl SettingsWin {
             let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
-            let mut win = SettingsWin { hwnd, renderer, size, scale, section: Section::Home, hovered: None, model, scroll: 0.0, dragging_slider: None, menu_open: false, pane_since: Instant::now(), flips: Vec::new(), tracking: false, timer: false };
+            let mut win = SettingsWin::around(hwnd, renderer, size, scale, model);
             win.draw();
             Some(win)
         }
+    }
+
+    fn around(hwnd: HWND, renderer: Renderer, size: (i32, i32), scale: f32, model: Model) -> Self {
+        let now = Instant::now();
+        SettingsWin { hwnd, renderer, size, scale, section: Section::Home, hovered: None, model, scroll: 0.0, scroll_target: 0.0, animating: false, dirty: false, fresh_motion: false, last_frame: now, pointer: None, dragging_slider: None, menu_open: false, pane_since: now, flips: Vec::new(), tracking: false }
+    }
+
+    pub fn start_motion(&mut self) {
+        if !self.animating {
+            self.animating = true;
+            self.fresh_motion = true;
+            self.dirty = false;
+            self.last_frame = Instant::now();
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty |= !self.animating;
+    }
+
+    pub fn want(&self) -> Want {
+        if self.animating { Want::Frame(self.renderer.frame_waitable()) } else { Want::Nothing }
+    }
+
+    pub fn is_due(&self, now: Instant, signaled: Option<HANDLE>) -> bool {
+        self.animating && frame_due(self.renderer.frame_waitable(), signaled, now.saturating_duration_since(self.last_frame), None)
+    }
+
+    pub fn step(&mut self, period: Option<f32>) {
+        if !self.animating {
+            return;
+        }
+        let now = Instant::now();
+        let gap = if std::mem::take(&mut self.fresh_motion) { crate::first_gap(period) } else { (now - self.last_frame).as_secs_f32() };
+        self.last_frame = now;
+        let before = self.scroll;
+        self.scroll = glide(self.scroll, self.scroll_target, crate::pace_dt(gap, period));
+        if self.scroll != before {
+            self.hover_again();
+        }
+        self.animating = self.present();
+    }
+
+    pub fn point_at(&mut self, px: f32, py: f32) {
+        self.pointer = Some((px, py));
+        if self.hover_again() {
+            self.mark_dirty();
+        }
+    }
+
+    fn hover_again(&mut self) -> bool {
+        let Some((px, py)) = self.pointer.filter(|_| self.dragging_slider.is_none()) else { return false };
+        let hit = self.hit(px, py);
+        std::mem::replace(&mut self.hovered, hit) != hit
     }
 
     pub fn go(&mut self, section: Section) {
         self.section = section;
         self.hovered = None;
         self.menu_open = false;
-        self.scroll = 0.0;
+        (self.scroll, self.scroll_target) = (0.0, 0.0);
         self.pane_since = Instant::now();
+        self.start_motion();
     }
 
     pub fn flipped(&mut self, action: Action) {
         self.flips.retain(|(_, at)| at.elapsed() < FLIP);
         self.flips.push((action, Instant::now()));
+        self.start_motion();
     }
 
     pub fn wheel(&mut self, notches: f32) {
         let (_, max) = view_parts(self.section, &self.model);
-        self.scroll = (self.scroll - notches * WHEEL_STEP).clamp(0.0, max);
+        self.scroll_target = (self.scroll_target - notches * WHEEL_STEP).clamp(0.0, max);
+        if self.scroll != self.scroll_target {
+            self.start_motion();
+        }
     }
 
     pub fn draw(&mut self) {
+        if self.present() {
+            self.start_motion();
+        } else {
+            self.animating = false;
+        }
+    }
+
+    fn present(&mut self) -> bool {
+        self.dirty = false;
         let (placed, max) = view_parts(self.section, &self.model);
+        self.scroll_target = self.scroll_target.clamp(0.0, max);
         self.scroll = self.scroll.clamp(0.0, max);
         self.flips.retain(|(_, at)| at.elapsed() < FLIP);
         let flips: Vec<(Action, f32)> = self.flips.iter().map(|(a, at)| (*a, ease_out(at.elapsed().as_secs_f32() / FLIP.as_secs_f32()))).collect();
         let pane_raw = self.pane_since.elapsed().as_secs_f32() / PANE.as_secs_f32();
-        let animating = !flips.is_empty() || pane_raw < 1.0;
+        let moving = !flips.is_empty() || pane_raw < 1.0 || self.scroll != self.scroll_target;
         let version = env!("CARGO_PKG_VERSION");
         let menu = lang_menu(&placed).filter(|_| self.menu_open);
         let (title, hint) = (self.section.title(), self.section.hint());
@@ -728,24 +808,7 @@ impl SettingsWin {
         if let Err(e) = self.renderer.present_settings(self.hwnd, self.size.0, self.size.1, self.scale, &view) {
             crate::system::log(&format!("settings: present_settings failed: {e}"));
         }
-        self.set_timer(animating);
-    }
-
-    fn set_timer(&mut self, on: bool) {
-        if on != self.timer {
-            self.timer = on;
-            unsafe {
-                if on {
-                    SetTimer(Some(self.hwnd), TIMER, FRAME_MS, None);
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), TIMER);
-                }
-            }
-        }
-    }
-
-    pub fn is_timer(&self, id: usize) -> bool {
-        id == TIMER
+        moving
     }
 
     pub fn hit(&self, px: f32, py: f32) -> Option<Action> {
@@ -793,6 +856,7 @@ impl SettingsWin {
 
     pub fn left(&mut self) {
         self.tracking = false;
+        self.pointer = None;
         self.hovered = None;
     }
 }
@@ -800,7 +864,6 @@ impl SettingsWin {
 impl Drop for SettingsWin {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -850,6 +913,115 @@ mod tests {
 
     fn chosen(ids: &[&str]) -> monitor::Choice {
         monitor::Choice::Selected(ids.iter().map(|id| id.to_string()).collect())
+    }
+
+    fn with_hidden_window(section: Section, test: impl FnOnce(&mut SettingsWin)) {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let size = (WIDTH as i32, HEIGHT as i32);
+            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), w!("Settings"), WS_POPUP, 0, 0, size.0, size.1, None, None, None, None).unwrap();
+            let mut win = SettingsWin::around(hwnd, Renderer::new().unwrap(), size, 1.0, model());
+            win.section = section;
+            win.pane_since = Instant::now().checked_sub(PANE).unwrap();
+            test(&mut win);
+        }
+    }
+
+    #[test]
+    fn the_wheel_moves_a_target_and_the_page_glides_to_it_then_rests() {
+        with_hidden_window(Section::Features, |win| {
+            let (_, max) = view_parts(win.section, &win.model);
+            assert!(max > WHEEL_STEP * 2.0);
+            assert_eq!(win.want(), Want::Nothing);
+            win.wheel(-1.0);
+            win.wheel(-1.0);
+            assert_eq!((win.scroll, win.scroll_target), (0.0, WHEEL_STEP * 2.0), "notches add up before the page moves");
+            assert!(win.animating && matches!(win.want(), Want::Frame(_)));
+            let period = Some(1.0 / 240.0);
+            win.step(period);
+            let first = anim::follow(0.0, WHEEL_STEP * 2.0, 1.0 / 240.0, SCROLL_RATE);
+            assert!((win.scroll - first).abs() < 1e-3, "the first frame already moves by one refresh: {}", win.scroll);
+            let mut last = win.scroll;
+            let started = Instant::now();
+            while win.animating {
+                win.step(period);
+                assert!(win.scroll >= last && win.scroll <= win.scroll_target, "never back and never past the target");
+                last = win.scroll;
+                assert!(started.elapsed() < Duration::from_secs(5), "stuck at {last}");
+            }
+            assert_eq!(win.scroll, WHEEL_STEP * 2.0);
+            assert_eq!(win.want(), Want::Nothing, "at rest it asks for no frames");
+        });
+    }
+
+    #[test]
+    fn a_glide_covers_the_same_way_at_any_refresh_rate_and_snaps_at_the_end() {
+        let after = |hz: u32| (0..hz / 10).fold(0.0, |at, _| glide(at, 400.0, 1.0 / hz as f32));
+        assert!((after(60) - after(240)).abs() < 0.05 && (after(240) - after(480)).abs() < 0.05);
+        assert_eq!(glide(399.8, 400.0, 1.0 / 240.0), 400.0);
+        assert!(glide(390.0, 400.0, 1.0 / 240.0) < 400.0);
+    }
+
+    #[test]
+    fn scrolling_stops_at_both_ends_and_follows_a_page_that_got_shorter() {
+        with_hidden_window(Section::Features, |win| {
+            let (_, max) = view_parts(win.section, &win.model);
+            win.wheel(1.0);
+            assert_eq!((win.scroll_target, win.animating), (0.0, false), "already at the top: nothing to draw");
+            win.wheel(-1000.0);
+            assert_eq!(win.scroll_target, max);
+            win.scroll = max;
+            win.model.stay_over_apps.clear();
+            win.draw();
+            let (_, shorter) = view_parts(win.section, &win.model);
+            assert!(shorter < max);
+            assert_eq!((win.scroll, win.scroll_target, win.animating), (shorter, shorter, false));
+        });
+    }
+
+    #[test]
+    fn another_section_starts_at_its_top_at_once_and_fades_in() {
+        with_hidden_window(Section::Features, |win| {
+            win.wheel(-3.0);
+            win.step(Some(1.0 / 240.0));
+            assert!(win.scroll > 0.0);
+            win.go(Section::Look);
+            assert_eq!((win.scroll, win.scroll_target, win.animating), (0.0, 0.0, true));
+            win.step(Some(1.0 / 240.0));
+            assert_eq!((win.scroll, win.animating), (0.0, true), "the pane is still fading in");
+        });
+    }
+
+    #[test]
+    fn a_row_gliding_under_a_still_cursor_becomes_the_hovered_one() {
+        with_hidden_window(Section::Features, |win| {
+            let (placed, _) = view_parts(win.section, &win.model);
+            let (first, other) = (placed[0].targets[0], placed[1].targets[0]);
+            let at = (first.0.x + 20.0, first.0.y + 10.0);
+            win.point_at(at.0, at.1);
+            assert_eq!((win.hovered, win.dirty), (Some(first.1), true));
+            win.draw();
+            win.point_at(at.0 + 1.0, at.1);
+            assert!(!win.dirty, "the same row is not drawn again");
+            win.scroll_target = other.0.y - first.0.y;
+            win.start_motion();
+            while win.animating {
+                win.step(Some(1.0 / 240.0));
+            }
+            assert_eq!(win.hovered, Some(other.1));
+        });
+    }
+
+    #[test]
+    fn hover_changes_wait_for_the_next_frame_while_something_moves() {
+        with_hidden_window(Section::Home, |win| {
+            win.mark_dirty();
+            assert!(win.dirty);
+            win.flipped(Action::Glass);
+            assert!(win.animating && !win.dirty, "the first frame draws it");
+            win.mark_dirty();
+            assert!(!win.dirty);
+        });
     }
 
     #[test]

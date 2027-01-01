@@ -212,20 +212,17 @@ pub struct Spring {
 }
 
 impl Spring {
-    const SLICE: f32 = 0.004;
+    const NEAR_CRITICAL: f32 = 1e-6;
 
     pub fn at(pos: f32) -> Spring {
         Spring { pos, vel: 0.0 }
     }
 
     pub fn step(&mut self, target: f32, dt: f32, t: Tuning) -> bool {
-        let mut left = dt;
-        while left > 0.0 {
-            let h = left.min(Self::SLICE);
-            let acc = t.k * (target - self.pos) - t.c * self.vel;
-            self.vel += acc * h;
-            self.pos += self.vel * h;
-            left -= h;
+        if dt > 0.0 {
+            let (offset, vel) = Self::swing(self.pos - target, self.vel, dt, t);
+            self.pos = target + offset;
+            self.vel = vel;
         }
         if (target - self.pos).abs() < t.rest_pos && self.vel.abs() < t.rest_vel {
             self.pos = target;
@@ -233,6 +230,30 @@ impl Spring {
             return false;
         }
         true
+    }
+
+    fn swing(x0: f32, v0: f32, dt: f32, t: Tuning) -> (f32, f32) {
+        let gamma = t.c / 2.0;
+        let delta = gamma * gamma - t.k;
+        if delta < -Self::NEAR_CRITICAL {
+            let omega = (-delta).sqrt();
+            let decay = (-gamma * dt).exp();
+            let (sin, cos) = (omega * dt).sin_cos();
+            let (a, b) = (x0, (v0 + gamma * x0) / omega);
+            return (decay * (a * cos + b * sin), decay * ((omega * b - gamma * a) * cos - (omega * a + gamma * b) * sin));
+        }
+        if delta <= Self::NEAR_CRITICAL {
+            let decay = (-gamma * dt).exp();
+            let b = v0 + gamma * x0;
+            let x = x0 + b * dt;
+            return (decay * x, decay * (b - gamma * x));
+        }
+        let root = delta.sqrt();
+        let (r1, r2) = (root - gamma, -root - gamma);
+        let c1 = (v0 - r2 * x0) / (2.0 * root);
+        let c2 = x0 - c1;
+        let (e1, e2) = ((r1 * dt).exp(), (r2 * dt).exp());
+        (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
     }
 }
 
@@ -367,6 +388,58 @@ mod tests {
         assert!((now.x - was.x).abs() < 1e-4 && (now.a - was.a).abs() < 1e-4, "going back picks the page up where it is");
         let settled = PageMorph::start(Some(&m.at(1.0)), page, page + 1, 1);
         assert_eq!(settled, PageMorph::start(None, page, page + 1, 1), "after a change ends the next one starts fresh");
+    }
+
+    #[test]
+    fn a_spring_follows_the_same_path_at_60_240_and_480_hz() {
+        let endless = |k: f32, c: f32| Tuning { k, c, rest_pos: 0.0, rest_vel: 0.0 };
+        let tunings = [
+            ("underdamped", endless(Tuning::NOTCH.k, Tuning::NOTCH.c)),
+            ("critically damped", endless(900.0, 60.0)),
+            ("overdamped", endless(220.0, 60.0)),
+            ("barely overdamped", endless(Tuning::BUBBLE.k, Tuning::BUBBLE.c)),
+        ];
+        for (name, t) in tunings {
+            let after = |hz: u32, frames: u32| {
+                let mut s = Spring { pos: 10.0, vel: -40.0 };
+                for _ in 0..frames {
+                    assert!(s.step(100.0, 1.0 / hz as f32, t));
+                }
+                s
+            };
+            for sixtieths in [1, 3, 6, 15, 30] {
+                let slow = after(60, sixtieths);
+                for (hz, frames) in [(240, sixtieths * 4), (480, sixtieths * 8)] {
+                    let fast = after(hz, frames);
+                    assert!((slow.pos - fast.pos).abs() < 2e-3 && (slow.vel - fast.vel).abs() < 5e-2, "{name} after {sixtieths}/60 s at {hz} Hz: {slow:?} {fast:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_spring_obeys_its_equation_of_motion() {
+        let h = 1e-2;
+        for t in [Tuning::NOTCH, Tuning::BUBBLE_GROW, Tuning { k: 220.0, c: 60.0, ..Tuning::BUBBLE }] {
+            let x = |dt: f32| Spring::swing(-1.0, 3.0, dt, t);
+            for at in [0.02, 0.05, 0.1] {
+                let (pos, vel) = x(at);
+                let (speed, pull) = ((x(at + h).0 - x(at - h).0) / (2.0 * h), (x(at + h).1 - x(at - h).1) / (2.0 * h));
+                assert!((speed - vel).abs() < 0.35, "{t:?} at {at}: {speed} {vel}");
+                assert!((pull + t.c * vel + t.k * pos).abs() < t.k * 0.05, "{t:?} at {at}: {pull}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_time_passing_moves_nothing_and_a_settled_spring_stays_settled() {
+        for dt in [0.0, -0.01] {
+            let mut resting = Spring::at(1.0);
+            assert!(!resting.step(1.0, dt, Tuning::NOTCH));
+            let mut moving = Spring { pos: 3.0, vel: 7.0 };
+            assert!(moving.step(50.0, dt, Tuning::NOTCH));
+            assert_eq!((moving.pos, moving.vel), (3.0, 7.0));
+        }
     }
 
     #[test]

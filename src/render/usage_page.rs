@@ -230,7 +230,7 @@ mod tests {
             let mut sheet = Vec::new();
             for tab in 0..3 {
                 renderer.usage_tab = tab;
-                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), time: "23:48", date: "T7, 31/10",
+                let view = View { mode: Mode::Expanded, size: target(Mode::Expanded, false), goal: target(Mode::Expanded, false), time: "23:48", date: "T7, 31/10",
                     battery: Some(Battery { percent: 77, charging: true, saver: false }), banner: None, music: None, live: false, robot: None,
                     phase: 0.0, banner_age: 0.0, lyrics: false, hovered: None, page: Page::Usage, morph: None, todos: &[], notes: &[],
                     weather: &weather::State::default(), page_age: 9.0, chart_age: 9.0, unit: weather::Unit::C, sun_view: false, cal: Default::default(), task: Default::default(), bubble: None,
